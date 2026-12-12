@@ -1,0 +1,27 @@
+services:
+  secure-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: devsecops-pipeline-lab:local
+    container_name: devsecops-secure-api
+    restart: unless-stopped
+    # Exposition restreinte à localhost par défaut (à placer derrière un reverse proxy TLS en prod)
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    # Durcissement runtime (principe du moindre privilège)
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Limites de ressources (protection contre l'épuisement CPU/RAM)
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64

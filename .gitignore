@@ -1,0 +1,21 @@
+# Dépendances & builds
+node_modules/
+dist/
+coverage/
+
+# Secrets & certificats (NE JAMAIS COMMITER)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+secrets/
+
+# Artifacts & logs locaux
+sbom*.json
+*.log
+.DS_Store
+Thumbs.db
