@@ -1,4 +1,4 @@
-# Usine Logicielle DevSecOps « Zéro Confiance » (`devsecops-pipeline-lab`)
+# Usine Logicielle DevSecOps (`devsecops-pipeline-lab`)
 
 [![DevSecOps CI/CD Pipeline](https://github.com/Ilan971/devsecops-pipeline-lab/actions/workflows/devsecops.yml/badge.svg?branch=main)](https://github.com/Ilan971/devsecops-pipeline-lab/actions/workflows/devsecops.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
