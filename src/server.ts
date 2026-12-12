@@ -1,9 +1,13 @@
 import { createApp } from "./app.ts";
+import { loadAuthConfigFromEnv } from "./auth.ts";
+import { createRepositoryFromEnv } from "./repository.ts";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
 
-const server = createApp();
+const auth = loadAuthConfigFromEnv();
+const repository = createRepositoryFromEnv();
+const server = createApp({ auth, repository });
 
 server.listen(PORT, HOST, () => {
   process.stdout.write(
@@ -13,11 +17,12 @@ server.listen(PORT, HOST, () => {
       event: "server_started",
       host: HOST,
       port: PORT,
+      storage: repository.backend,
     })}\n`
   );
 });
 
-function shutdown(signal: string): void {
+async function shutdown(signal: string): Promise<void> {
   process.stdout.write(
     `${JSON.stringify({
       timestamp: new Date().toISOString(),
@@ -26,8 +31,11 @@ function shutdown(signal: string): void {
       signal,
     })}\n`
   );
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    await repository.close();
+    process.exit(0);
+  });
 }
 
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

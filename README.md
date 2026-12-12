@@ -1,66 +1,67 @@
 # Usine Logicielle DevSecOps « Zéro Confiance » (`devsecops-pipeline-lab`)
 
-Projet d'ingénierie **DevSecOps & Supply Chain Security** démontrant l'industrialisation sécurisée d'une API REST TypeScript / Node.js : **zéro dépendance externe runtime**, conteneurisation **Docker multi-stage durcie non-root**, pipeline CI/CD **GitHub Actions à 6 verrous automatisés** (*Shift Left*) et génération d'un **SBOM CycloneDX**.
+Projet d'ingénierie **DevSecOps, AppSec, IaC & Supply Chain Security** démontrant l'industrialisation sécurisée d'une **API REST TypeScript / Node.js 24** avec persistance **PostgreSQL 16**, authentification **JWT HS256 + RBAC (`ANALYST` / `ADMIN`)**, module **Terraform IaC cloisonné** (VPC 3-tiers + RDS privé chiffré KMS), conteneurisation **Docker durcie non-root**, **DAST OWASP ZAP**, et génération de **SBOM CycloneDX**.
 
 ---
 
-## Architecture du pipeline DevSecOps
+## Architecture du pipeline DevSecOps (7 verrous automatisés)
 
 ```mermaid
 flowchart LR
     Dev["Commit / Pull Request"] --> G1["Gate 1: Gitleaks (Secrets)"]
-    Dev --> G2["Gate 2: Tests Unitaires & Sécu (Node 24)"]
-    Dev --> G3["Gate 3: Semgrep SAST (OWASP)"]
-    Dev --> G4["Gate 4: Trivy Config (Dockerfile & Compose)"]
+    Dev --> G2["Gate 2: Tests JWT/RBAC, SQLi & PostgreSQL 16"]
+    Dev --> G3["Gate 3: Semgrep SAST (OWASP + JS/TS)"]
+    Dev --> G4["Gate 4: npm audit + Terraform Validate + Trivy IaC"]
 
-    G1 --> Build["Gate 5: Docker Multi-Stage Build + Smoke Test Non-Root"]
+    G1 --> Build["Gate 5: Docker Multi-Stage + Audit Conteneur + RBAC Live"]
     G2 --> Build
     G3 --> Build
     G4 --> Build
 
-    Build --> ScanImg["Gate 5a/5b: Trivy Image (Bloque CRITICAL/HIGH fixables)"]
-    ScanImg --> SBOM["Gate 6: SBOM CycloneDX (Artifact CI)"]
+    Build --> DAST["Gate 5c: DAST OWASP ZAP Baseline (Rapport HTML/MD)"]
+    DAST --> ScanImg["Gate 6: Trivy Image (Bloque CRITICAL/HIGH fixables)"]
+    ScanImg --> SBOM["Gate 7: SBOM CycloneDX (Artifact CI)"]
 ```
 
 ---
 
-## Les 6 verrous de sécurité automatisés
+## Les 7 verrous de sécurité automatisés
 
-| Porte (Gate) | Outil | Ce qui est vérifié | Politique d'arbitrage |
+| Porte (Gate) | Outil(s) | Ce qui est vérifié | Politique d'arbitrage |
 | :--- | :--- | :--- | :--- |
-| **Gate 1 — Secrets** | **Gitleaks** | Clés API, tokens, mots de passe dans le code et l'historique Git | **Bloquant** dès la moindre fuite détectée |
-| **Gate 2 — Tests** | **Node.js `node:test`** | Fonctionnel + en-têtes OWASP, validation stricte, rejet payload > 10 Ko | **Bloquant** si un test échoue |
-| **Gate 3 — SAST** | **Semgrep** | Failles OWASP Top 10 & sécurité TypeScript (`p/security-audit`) | **Bloquant** sur toute règle en erreur |
-| **Gate 4 — IaC / Docker** | **Trivy Config** | Mauvaises configurations dans `Dockerfile` et `docker-compose.yml` | **Bloquant** sur `CRITICAL` / `HIGH` |
-| **Gate 5 — Image & Runtime** | **Docker + Trivy Image** | Build multi-stage non-root, smoke test `--read-only --cap-drop ALL`, scan CVE | **Bloquant** sur `CRITICAL` / `HIGH` fixables ; **Avertissement** sur `MEDIUM` / `LOW` |
-| **Gate 6 — Supply Chain** | **Trivy SBOM** | Inventaire logiciel complet (**CycloneDX JSON**) archivé 30 jours | Conformité & traçabilité (NIS2 / CRA) |
+| **Gate 1 — Secrets** | **Gitleaks (`HEAD`)** | Clés API, JWT, mots de passe dans le code et l'historique de la branche | **Bloquant** dès la moindre fuite détectée |
+| **Gate 2 — Intégration & AppSec** | **Node.js 24 + `postgres:16-alpine`** | Auth JWT (`alg:none`, expiration, signature), RBAC (`401`/`403`/`204`), SQLi paramétrée, CRLF, Prototype Pollution, Rate Limit (`429`), concurrence | **Bloquant** si un test échoue |
+| **Gate 3 — SAST** | **Semgrep** | Failles OWASP Top 10, `p/security-audit`, `p/javascript`, `p/typescript` | **Bloquant** sur toute détection |
+| **Gate 4 — SCA & IaC** | **`npm audit` + Terraform 1.9 + Trivy Config** | CVE prod `node_modules`, `terraform fmt/validate`, audit sécurité `Dockerfile`, `docker-compose.yml` et `infra/terraform/` | **Bloquant** sur `CRITICAL` / `HIGH` |
+| **Gate 5 — Conteneur & DAST** | **Docker + Audit Runtime + OWASP ZAP** | Non-root `uid=10001`, `CapEff=0`, `read-only rootfs`, absence de `npm/yarn/curl`, sondes JWT/RBAC live + **DAST OWASP ZAP Baseline** | **Bloquant** sur échec d'audit ; rapport ZAP archivé |
+| **Gate 6 — Image CVE** | **Trivy Image (`image.tar`)** | Scan OS Alpine + Node.js + `pg` sans monter `/var/run/docker.sock` | **Bloquant** sur `CRITICAL`/`HIGH` fixables ; **Alerte** sur `MEDIUM`/`LOW` |
+| **Gate 7 — Supply Chain** | **Trivy SBOM** | Inventaire logiciel complet (**CycloneDX JSON**) archivé 30 jours | Traçabilité CVE & conformité (**NIS2 / CRA**) |
 
 ---
 
-## Sécurité applicative & durcissement conteneur
+## Sécurité applicative, Base de données & Infrastructure IaC
 
-### 1. Application (`src/`)
-* **Zéro dépendance runtime tierce** (`dependencies: {}`) : surface d'attaque *Supply Chain* réduite au minimum vital.
-* **En-têtes HTTP OWASP :** `Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, suppression de `X-Powered-By`.
-* **Résilience & AppSec :** limite stricte de payload (`10 Ko`, rejet `413`), vérification `Content-Type: application/json` (`415` anti-CSRF), contrôle des méthodes HTTP (`405` + `Allow`), rejet des injections CRLF/NUL et prototype pollution (`__proto__`), rate-limiting borné par IP (`100 req/min` → `429` + `Retry-After`), timeouts anti-Slowloris, aucune fuite de stack trace.
+### 1. Application & IAM (`src/`)
+* **Authentification JWT HS256 (natif `node:crypto`) :** tokens courte durée (`15 min`), rejet explicite des attaques `alg: none` et de confusion d'algorithme, vérification en temps constant (`timingSafeEqual`), `JWT_SECRET` obligatoire par variable d'environnement (fail-closed).
+* **Contrôle d'accès RBAC :** `GET /health` public ; `GET`/`POST /api/v1/incidents` réservés aux utilisateurs authentifiés (`ANALYST` ou `ADMIN`, sinon `401`) ; `DELETE /api/v1/incidents/:id` strictement réservé au rôle **`ADMIN`** (`403 Forbidden` pour `ANALYST`).
+* **Persistance PostgreSQL 16 (`src/repository.ts`, `db/init.sql`) :** driver officiel `pg`, requêtes **100 % paramétrées (`$1..$5`)** contre les injections SQL, support TLS (`DATABASE_SSL`), repli mémoire borné pour tests rapides.
+* **En-têtes OWASP & Anti-Abus :** `CSP`, `HSTS`, `X-Frame-Options: DENY`, `nosniff`, `Permissions-Policy`, rejet `415` (`Content-Type`), `405` (`Allow`), `413` (> 10 Ko), rejet CRLF/NUL/Prototype Pollution, Rate Limiting borné (`100 req/min` → `429` + `Retry-After`), timeouts anti-Slowloris.
 
-### 2. Conteneur (`Dockerfile` & `docker-compose.yml`)
-* **Multi-stage build `node:24-alpine` :** tests exécutés dans le stage `verify` ; image finale `runtime` de **`245 Mo`** *(vs ~1,1 Go pour `node:24` Debian standard)* avec suppression de `npm`, `npx`, `yarn` et `corepack`.
-* **Moindre privilège vérifié en CI :** utilisateur dédié `appuser` (`uid=10001`), `CapEff: 0000000000000000` (`cap_drop: ALL`), système de fichiers racine en lecture seule (`--read-only` + `chmod -R a-w /app`), `no-new-privileges:true`, limites RAM (`128m`), CPU (`0.5`) et PID (`64`).
-* **Healthcheck natif Node.js :** aucune installation de `curl` ou `wget` dans l'image finale.
+### 2. Infrastructure as Code (`infra/terraform/`) & Conteneur (`Dockerfile`, `docker-compose.yml`)
+* **Module Terraform AWS (`eu-west-3` Paris) :** VPC cloisonné en 3 tiers (*Public ALB* / *Privé App* / *Isolé DB*), Security Group par défaut verrouillé, **VPC Flow Logs chiffrés KMS**, **RDS PostgreSQL 16 Multi-AZ** sans IP publique (`publicly_accessible = false`), `rds.force_ssl = 1`, chiffrement **KMS avec rotation annuelle**, mot de passe géré par **AWS Secrets Manager** (`manage_master_user_password = true`), authentification IAM activée.
+* **Docker Multi-Stage durci :** stage `verify` (`npm ci`, `npm test`, `npm prune --omit=dev`) → stage `runtime` Alpine minimal sans `npm`/`yarn`/`corepack`/`curl`, `USER 10001:10001`, `read_only: true`, `cap_drop: [ALL]`, réseau `backend-net` `internal: true` isolant PostgreSQL.
 
 ---
 
 ## Démarrage rapide en local
 
 ```bash
-# 1. Lancer les 16 tests automatisés (fonctionnel, AppSec, charge & concurrence)
+# 1. Installer les dépendances verrouillées et lancer les tests (mémoire)
+npm ci
 npm test
 
-# 2. Démarrer l'API en local (http://127.0.0.1:3000/health)
-npm start
-
-# 3. (Optionnel, si Docker est installé) Lancer le conteneur durci
+# 2. (Optionnel, avec Docker) Lancer la stack complète API durcie + PostgreSQL 16 isolé
+cp .env.example .env   # puis définir des mots de passe forts dans .env
 docker compose up --build
 ```
 
@@ -68,15 +69,15 @@ docker compose up --build
 
 ## Preuves d'exécution CI/CD vérifiées (GitHub Actions)
 
-* **Branche `main` (100 % verte — 6/6 portes validées) :**
-  * Image finale durcie : **`245 Mo`** | Runtime : **`uid=10001(appuser)`** | **`CapEff: 0000000000000000`** | **0 CVE `CRITICAL/HIGH` fixable** | Artifact **SBOM CycloneDX** (`sbom-cyclonedx`) généré.
+* **Branche `main` (100 % verte — 7/7 portes validées) :**
+  * Tests d'intégration réels sur **PostgreSQL 16** + validation **Terraform 1.9** + **Trivy IaC** + audit conteneur (`uid=10001`, `CapEff=0000000000000000`, `read-only`) + **DAST OWASP ZAP** + **0 CVE `CRITICAL/HIGH` fixable** + **SBOM CycloneDX** archivé.
   * Voir les runs : [GitHub Actions — `main`](https://github.com/Ilan971/devsecops-pipeline-lab/actions)
 * **Pull Request #1 de démonstration (blocage prouvé en rouge) :**
-  * Branche `demo/security-gate-test` contenant volontairement un secret factice et des failles SAST (`eval`, `child_process.exec`, `md5`, `RegExp` dynamique) — voir [`docs/demo-pr-scenario.md`](./docs/demo-pr-scenario.md).
-  * Résultat vérifié sur [Run PR #1 (échec attendu)](https://github.com/Ilan971/devsecops-pipeline-lab/actions/runs/48967011620) : **Gate 1 (Gitleaks)** ❌ et **Gate 3 (Semgrep OWASP)** ❌ coupent net le pipeline et **annulent automatiquement Gate 5 & 6 (Build Docker & SBOM)** 🚫.
+  * Branche `demo/security-gate-test` contenant volontairement un secret synthétique et des failles SAST (`eval`, `child_process.exec`, `md5`, `RegExp` dynamique) — voir [`docs/demo-pr-scenario.md`](./docs/demo-pr-scenario.md).
+  * Résultat vérifié sur [Run PR #1 (échec attendu)](https://github.com/Ilan971/devsecops-pipeline-lab/actions/runs/48967011620) : **Gate 1 (Gitleaks)** ❌ et **Gate 3 (Semgrep OWASP)** ❌ coupent net le pipeline et **annulent automatiquement le build Docker, le DAST et le SBOM** 🚫.
 
 ---
 
 ## Arbitrages d'architecture
 
-L'ensemble des choix techniques et compromis (taille d'image, arbitrage CVE `CRITICAL/HIGH` vs `MEDIUM/LOW`, choix d'outils open-source, SBOM CycloneDX, moindre privilège) est documenté dans [`ADR.md`](./ADR.md).
+L'ensemble des choix techniques et compromis (JWT HS256, RBAC, PostgreSQL paramétré, Terraform cloisonné, seuils CVE, outils open-source, SBOM CycloneDX, DAST ZAP) est documenté dans [`ADR.md`](./ADR.md).

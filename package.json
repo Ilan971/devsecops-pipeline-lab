@@ -11,5 +11,11 @@
     "test": "node --test tests/app.test.ts"
   },
   "author": "Ilan Molia",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  }
 }

@@ -1,25 +1,30 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+import {
+  authenticateUser,
+  createJwt,
+  extractBearerToken,
+  verifyJwt,
+  type AuthConfig,
+} from "./auth.ts";
+import { InMemoryIncidentRepository, type IncidentRepository } from "./repository.ts";
 import {
   applySecurityHeaders,
   assertJsonContentType,
   checkRateLimit,
   InvalidJsonError,
-  MAX_INCIDENTS,
   PayloadTooLargeError,
   readJsonBody,
   UnsupportedMediaTypeError,
   validateIncidentInput,
-  type IncidentSeverity,
 } from "./security.ts";
 
-export interface SecurityIncident {
-  id: string;
-  title: string;
-  severity: IncidentSeverity;
-  source: string;
-  createdAt: string;
+export interface AppOptions {
+  auth: AuthConfig;
+  repository?: IncidentRepository;
 }
+
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -44,16 +49,9 @@ function logEvent(
   process.stdout.write(`${JSON.stringify(entry)}\n`);
 }
 
-export function createApp(): Server {
-  const incidents: SecurityIncident[] = [
-    {
-      id: "inc-0001",
-      title: "Scan de ports détecté sur interface DMZ",
-      severity: "MEDIUM",
-      source: "opnsense-fw",
-      createdAt: "2026-12-12T10:00:00.000Z",
-    },
-  ];
+export function createApp(options: AppOptions): Server {
+  const repository = options.repository ?? new InMemoryIncidentRepository();
+  const { auth } = options;
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     applySecurityHeaders(res);
@@ -79,71 +77,159 @@ export function createApp(): Server {
     }
 
     try {
+      // -----------------------------------------------------------------------
+      // Public : /health (GET / HEAD)
+      // -----------------------------------------------------------------------
       if (pathname === "/health") {
         if (method !== "GET" && method !== "HEAD") {
           res.setHeader("Allow", "GET, HEAD");
           sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
           return;
         }
-        const body = {
-          status: "ok",
-          service: "devsecops-pipeline-lab",
-          uptimeSeconds: Math.floor(process.uptime()),
-        };
+        const dbHealthy = await repository.healthCheck();
+        const statusCode = dbHealthy ? 200 : 503;
         if (method === "HEAD") {
-          res.statusCode = 200;
+          res.statusCode = statusCode;
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           res.end();
           return;
         }
-        sendJson(res, 200, body);
+        sendJson(res, statusCode, {
+          status: dbHealthy ? "ok" : "degraded",
+          service: "devsecops-pipeline-lab",
+          storage: repository.backend,
+          uptimeSeconds: Math.floor(process.uptime()),
+        });
         return;
       }
 
-      if (pathname === "/api/v1/incidents") {
-        if (method === "GET") {
-          sendJson(res, 200, { count: incidents.length, items: incidents });
+      // -----------------------------------------------------------------------
+      // Public : POST /api/v1/auth/token (émission JWT HS256 courte durée)
+      // -----------------------------------------------------------------------
+      if (pathname === "/api/v1/auth/token") {
+        if (method !== "POST") {
+          res.setHeader("Allow", "POST");
+          sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
+          return;
+        }
+        assertJsonContentType(req);
+        const rawBody = await readJsonBody(req);
+        if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+          sendJson(res, 400, { error: "Identifiants JSON invalides." });
+          return;
+        }
+        const { username, password } = rawBody as Record<string, unknown>;
+        if (typeof username !== "string" || typeof password !== "string") {
+          sendJson(res, 400, { error: "Champs 'username' et 'password' requis." });
           return;
         }
 
-        if (method === "POST") {
-          assertJsonContentType(req);
-          const rawBody = await readJsonBody(req);
-          const validation = validateIncidentInput(rawBody);
+        const user = authenticateUser(username, password, auth.users);
+        if (!user) {
+          logEvent("WARN", "auth_failed", { clientIp });
+          sendJson(res, 401, { error: "Identifiants invalides." });
+          return;
+        }
 
-          if (!validation.ok) {
-            logEvent("WARN", "invalid_incident_payload", {
-              clientIp,
-              reason: validation.error,
-            });
-            sendJson(res, 400, { error: validation.error });
+        const issued = createJwt(
+          user.username,
+          user.role,
+          auth.jwtSecret,
+          auth.tokenTtlSeconds
+        );
+        logEvent("INFO", "auth_token_issued", { sub: user.username, role: user.role });
+        sendJson(res, 200, {
+          access_token: issued.token,
+          token_type: "Bearer",
+          expires_in: issued.expiresIn,
+          role: user.role,
+        });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Protégé par JWT + RBAC : /api/v1/incidents et /api/v1/incidents/:id
+      // -----------------------------------------------------------------------
+      if (pathname === "/api/v1/incidents" || pathname.startsWith("/api/v1/incidents/")) {
+        const token = extractBearerToken(req.headers.authorization);
+        const claims = token ? verifyJwt(token, auth.jwtSecret) : null;
+
+        if (!claims) {
+          res.setHeader("WWW-Authenticate", 'Bearer realm="incident-api"');
+          logEvent("WARN", "unauthorized_access", { clientIp, method, path: pathname });
+          sendJson(res, 401, { error: "Authentification Bearer JWT valide requise." });
+          return;
+        }
+
+        if (pathname === "/api/v1/incidents") {
+          if (method === "GET") {
+            const items = await repository.list();
+            sendJson(res, 200, { count: items.length, items });
             return;
           }
 
-          if (incidents.length >= MAX_INCIDENTS) {
-            incidents.shift();
+          if (method === "POST") {
+            assertJsonContentType(req);
+            const rawBody = await readJsonBody(req);
+            const validation = validateIncidentInput(rawBody);
+
+            if (!validation.ok) {
+              logEvent("WARN", "invalid_incident_payload", {
+                sub: claims.sub,
+                reason: validation.error,
+              });
+              sendJson(res, 400, { error: validation.error });
+              return;
+            }
+
+            const created = await repository.create(validation.data, claims.sub);
+            logEvent("INFO", "incident_created", {
+              id: created.id,
+              severity: created.severity,
+              source: created.source,
+              createdBy: claims.sub,
+            });
+            sendJson(res, 201, created);
+            return;
           }
 
-          const created: SecurityIncident = {
-            id: randomUUID(),
-            title: validation.data.title,
-            severity: validation.data.severity,
-            source: validation.data.source,
-            createdAt: new Date().toISOString(),
-          };
-
-          incidents.push(created);
-          logEvent("INFO", "incident_created", {
-            id: created.id,
-            severity: created.severity,
-            source: created.source,
-          });
-          sendJson(res, 201, created);
+          res.setHeader("Allow", "GET, POST");
+          sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
           return;
         }
 
-        res.setHeader("Allow", "GET, POST");
-        sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
+        // DELETE /api/v1/incidents/:id — réservé au rôle ADMIN (RBAC strict)
+        const idSegment = pathname.slice("/api/v1/incidents/".length);
+        if (method !== "DELETE") {
+          res.setHeader("Allow", "DELETE");
+          sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
+          return;
+        }
+
+        if (claims.role !== "ADMIN") {
+          logEvent("WARN", "rbac_forbidden", {
+            sub: claims.sub,
+            role: claims.role,
+            action: "DELETE_INCIDENT",
+          });
+          sendJson(res, 403, { error: "Accès refusé : rôle ADMIN requis." });
+          return;
+        }
+
+        if (!UUID_V4_RE.test(idSegment)) {
+          sendJson(res, 400, { error: "Identifiant UUID invalide." });
+          return;
+        }
+
+        const deleted = await repository.deleteById(idSegment);
+        if (!deleted) {
+          sendJson(res, 404, { error: "Incident introuvable." });
+          return;
+        }
+
+        logEvent("INFO", "incident_deleted", { id: idSegment, deletedBy: claims.sub });
+        res.statusCode = 204;
+        res.end();
         return;
       }
 

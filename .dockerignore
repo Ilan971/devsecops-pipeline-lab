@@ -2,6 +2,9 @@
 .github
 .gitignore
 docs
+infra
+db
+zap-report
 *.md
 .env
 .env.*
