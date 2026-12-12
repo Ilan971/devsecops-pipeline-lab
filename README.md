@@ -41,12 +41,12 @@ flowchart LR
 
 ### 1. Application (`src/`)
 * **Zéro dépendance runtime tierce** (`dependencies: {}`) : surface d'attaque *Supply Chain* réduite au minimum vital.
-* **En-têtes HTTP OWASP :** `Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, suppression de `X-Powered-By`.
-* **Résilience & anti-abus :** limite stricte de payload (`10 Ko`), validation typée des entrées, rate-limiting par IP, timeouts HTTP (`headersTimeout`, `requestTimeout` contre Slowloris), aucune fuite de stack trace en erreur `500`.
+* **En-têtes HTTP OWASP :** `Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, suppression de `X-Powered-By`.
+* **Résilience & AppSec :** limite stricte de payload (`10 Ko`, rejet `413`), vérification `Content-Type: application/json` (`415` anti-CSRF), contrôle des méthodes HTTP (`405` + `Allow`), rejet des injections CRLF/NUL et prototype pollution (`__proto__`), rate-limiting borné par IP (`100 req/min` → `429` + `Retry-After`), timeouts anti-Slowloris, aucune fuite de stack trace.
 
 ### 2. Conteneur (`Dockerfile` & `docker-compose.yml`)
-* **Multi-stage build `node:24-alpine` :** les tests tournent dans le stage `verify` ; l'image finale `runtime` ne contient ni tests ni outils superflus.
-* **Moindre privilège :** utilisateur dédié `appuser` (`UID 10001`), fichiers applicatifs en lecture seule (`chmod -R a-w /app`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, limites RAM (`128m`), CPU (`0.5`) et PID (`64`).
+* **Multi-stage build `node:24-alpine` :** tests exécutés dans le stage `verify` ; image finale `runtime` de **`245 Mo`** *(vs ~1,1 Go pour `node:24` Debian standard)* avec suppression de `npm`, `npx`, `yarn` et `corepack`.
+* **Moindre privilège vérifié en CI :** utilisateur dédié `appuser` (`uid=10001`), `CapEff: 0000000000000000` (`cap_drop: ALL`), système de fichiers racine en lecture seule (`--read-only` + `chmod -R a-w /app`), `no-new-privileges:true`, limites RAM (`128m`), CPU (`0.5`) et PID (`64`).
 * **Healthcheck natif Node.js :** aucune installation de `curl` ou `wget` dans l'image finale.
 
 ---
@@ -54,7 +54,7 @@ flowchart LR
 ## Démarrage rapide en local
 
 ```bash
-# 1. Lancer la suite de tests unitaires et de sécurité (Node.js >= 22.18 / 24)
+# 1. Lancer les 16 tests automatisés (fonctionnel, AppSec, charge & concurrence)
 npm test
 
 # 2. Démarrer l'API en local (http://127.0.0.1:3000/health)
@@ -66,12 +66,14 @@ docker compose up --build
 
 ---
 
-## Preuve de blocage (Pull Request de démonstration)
+## Preuves d'exécution CI/CD vérifiées (GitHub Actions)
 
-Pour valider en conditions réelles que la pipeline coupe net une mise en production non conforme, suivre le scénario documenté dans [`docs/demo-pr-scenario.md`](./docs/demo-pr-scenario.md) :
-1. Introduction volontaire d'un faux secret + faille SAST sur une branche `demo/security-gate-test`.
-2. Vérification dans l'onglet **GitHub Actions** : `Gate 1 (Gitleaks)` et `Gate 3 (Semgrep)` passent en échec et empêchent le build de l'image (`Gate 5` automatiquement annulée).
-3. *(À compléter après votre premier run GitHub Actions : ajouter ici vos captures d'écran de la PR bloquée en rouge, puis du run `main` 100 % vert et de la taille finale de l'image Docker.)*
+* **Branche `main` (100 % verte — 6/6 portes validées) :**
+  * Image finale durcie : **`245 Mo`** | Runtime : **`uid=10001(appuser)`** | **`CapEff: 0000000000000000`** | **0 CVE `CRITICAL/HIGH` fixable** | Artifact **SBOM CycloneDX** (`sbom-cyclonedx`) généré.
+  * Voir les runs : [GitHub Actions — `main`](https://github.com/Ilan971/devsecops-pipeline-lab/actions)
+* **Pull Request #1 de démonstration (blocage prouvé en rouge) :**
+  * Branche `demo/security-gate-test` contenant volontairement un secret factice et des failles SAST (`eval`, `child_process.exec`, `md5`, `RegExp` dynamique) — voir [`docs/demo-pr-scenario.md`](./docs/demo-pr-scenario.md).
+  * Résultat vérifié sur [Run PR #1 (échec attendu)](https://github.com/Ilan971/devsecops-pipeline-lab/actions/runs/48967011620) : **Gate 1 (Gitleaks)** ❌ et **Gate 3 (Semgrep OWASP)** ❌ coupent net le pipeline et **annulent automatiquement Gate 5 & 6 (Build Docker & SBOM)** 🚫.
 
 ---
 

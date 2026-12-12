@@ -114,20 +114,57 @@ jobs:
           echo "- Image : \`devsecops-pipeline-lab:ci\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Taille finale : **$IMAGE_SIZE** (multi-stage Alpine non-root, sans npm/yarn)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Smoke test runtime (non-root user + /health endpoint)
+      - name: Smoke test & Audit durcissement runtime (non-root, read-only, cap_drop, AppSec)
         run: |
           docker run -d --name api-smoke \
             --read-only \
             --tmpfs /tmp:noexec,nosuid,size=16m \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
+            --memory 128m \
+            --cpus 0.5 \
+            --pids-limit 64 \
             -p 127.0.0.1:3000:3000 \
             devsecops-pipeline-lab:ci
           sleep 2
+
+          # 1. Vérification utilisateur non-root (UID 10001)
           RUNTIME_ID=$(docker exec api-smoke id)
           echo "UID runtime : $RUNTIME_ID"
-          echo "- Utilisateur runtime : \`$RUNTIME_ID\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "$RUNTIME_ID" | grep -q "uid=10001(appuser)"
+
+          # 2. Vérification zéro capability Linux (CapEff = 0)
+          CAP_EFF=$(docker exec api-smoke grep '^CapEff:' /proc/1/status)
+          echo "Capabilities : $CAP_EFF"
+          echo "$CAP_EFF" | grep -q "0000000000000000"
+
+          # 3. Vérification système de fichiers racine en lecture seule
+          if docker exec api-smoke sh -c 'touch /app/pwn 2>/dev/null || touch /etc/pwn 2>/dev/null'; then
+            echo "ERREUR : le système de fichiers est inscriptible !"
+            exit 1
+          fi
+          echo "Read-only rootfs vérifié ✅"
+
+          # 4. Vérification suppression des outils d'attaque/package managers (npm, yarn, curl, wget)
+          for bin in npm npx yarn corepack curl; do
+            if docker exec api-smoke sh -c "command -v $bin >/dev/null 2>&1"; then
+              echo "ERREUR : binaire superflu présent dans l'image : $bin"
+              exit 1
+            fi
+          done
+          echo "Outils superflus absents vérifié ✅"
+
+          # 5. Sondes HTTP & AppSec live contre le conteneur durci
           curl -fsS -i http://127.0.0.1:3000/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X HEAD http://127.0.0.1:3000/health)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE http://127.0.0.1:3000/health)" = "405"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/plain' -d '{}' http://127.0.0.1:3000/api/v1/incidents)" = "415"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"title":"Smoke test CI","severity":"LOW","source":"ci-probe"}' http://127.0.0.1:3000/api/v1/incidents)" = "201"
+          echo "Sondes HTTP/AppSec live vérifiées ✅"
+
+          echo "- Utilisateur runtime : \`$RUNTIME_ID\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Capabilities Linux : \`$CAP_EFF\` (cap_drop ALL vérifié)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Audit conteneur : \`read-only rootfs\` + absence de \`npm/yarn/curl\` + sondes AppSec **OK** ✅" >> "$GITHUB_STEP_SUMMARY"
           docker rm -f api-smoke
 
       - name: Export Docker image archive (no docker.sock mount needed)

@@ -1,8 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-export const MAX_BODY_BYTES = 10 * 1024; // 10 KB max payload (anti-DoS)
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 100;
+export const MAX_BODY_BYTES = 10 * 1024; // 10 Ko max (anti-DoS)
+export const MAX_INCIDENTS = 1_000; // Borne mémoire anti-OOM (conteneur 128 Mo)
+export const RATE_LIMIT_WINDOW_MS = 60_000;
+export const RATE_LIMIT_MAX_REQUESTS = 100;
+const MAX_RATE_KEYS = 10_000;
 
 interface RateEntry {
   count: number;
@@ -10,6 +12,10 @@ interface RateEntry {
 }
 
 const rateStore = new Map<string, RateEntry>();
+
+// Caractères de contrôle ASCII (prévention log injection / CRLF injection)
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Applique des en-têtes HTTP de sécurité stricts (OWASP / ANSSI).
@@ -35,13 +41,26 @@ export function applySecurityHeaders(res: ServerResponse): void {
 }
 
 /**
- * Rate limiting léger en mémoire par adresse IP (protection anti-abus / brute-force).
+ * Rate limiting borné en mémoire par adresse IP (anti-abus & anti-OOM).
  */
 export function checkRateLimit(clientIp: string): {
   allowed: boolean;
   remaining: number;
+  retryAfterSeconds: number;
 } {
   const now = Date.now();
+
+  // Purge défensive si le store atteint son plafond mémoire
+  if (rateStore.size >= MAX_RATE_KEYS && !rateStore.has(clientIp)) {
+    for (const [key, entry] of rateStore) {
+      if (now > entry.resetAt) rateStore.delete(key);
+    }
+    if (rateStore.size >= MAX_RATE_KEYS) {
+      const oldestKey = rateStore.keys().next().value;
+      if (oldestKey !== undefined) rateStore.delete(oldestKey);
+    }
+  }
+
   const current = rateStore.get(clientIp);
 
   if (!current || now > current.resetAt) {
@@ -49,15 +68,27 @@ export function checkRateLimit(clientIp: string): {
       count: 1,
       resetAt: now + RATE_LIMIT_WINDOW_MS,
     });
-    return { allowed: true, remaining: RATE_LIMIT_MAX_REQUESTS - 1 };
+    return {
+      allowed: true,
+      remaining: RATE_LIMIT_MAX_REQUESTS - 1,
+      retryAfterSeconds: 0,
+    };
   }
 
   if (current.count >= RATE_LIMIT_MAX_REQUESTS) {
-    return { allowed: false, remaining: 0 };
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds: Math.max(1, Math.ceil((current.resetAt - now) / 1000)),
+    };
   }
 
   current.count += 1;
-  return { allowed: true, remaining: RATE_LIMIT_MAX_REQUESTS - current.count };
+  return {
+    allowed: true,
+    remaining: RATE_LIMIT_MAX_REQUESTS - current.count,
+    retryAfterSeconds: 0,
+  };
 }
 
 export function resetRateLimitStore(): void {
@@ -78,10 +109,33 @@ export class InvalidJsonError extends Error {
   }
 }
 
+export class UnsupportedMediaTypeError extends Error {
+  constructor() {
+    super("Content-Type must be application/json");
+    this.name = "UnsupportedMediaTypeError";
+  }
+}
+
 /**
- * Lit et parse un corps JSON avec une limite stricte en octets.
+ * Vérifie strictement l'en-tête Content-Type (bloque les requêtes text/plain / formulaires).
+ */
+export function assertJsonContentType(req: IncomingMessage): void {
+  const contentType = req.headers["content-type"] ?? "";
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase();
+  if (mediaType !== "application/json") {
+    throw new UnsupportedMediaTypeError();
+  }
+}
+
+/**
+ * Lit et parse un corps JSON avec pré-vérification Content-Length et limite stricte en octets.
  */
 export async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const declaredLength = Number(req.headers["content-length"] ?? 0);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    throw new PayloadTooLargeError();
+  }
+
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -129,7 +183,7 @@ const VALID_SEVERITIES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Valide strictement les entrées utilisateur avant traitement (prévention injections / données malformées).
+ * Valide strictement les entrées utilisateur (types, tailles, anti-CRLF/log injection, anti prototype pollution).
  */
 export function validateIncidentInput(
   payload: unknown
@@ -139,10 +193,33 @@ export function validateIncidentInput(
   }
 
   const record = payload as Record<string, unknown>;
-  const title = typeof record.title === "string" ? record.title.trim() : "";
-  const severity =
-    typeof record.severity === "string" ? record.severity.trim().toUpperCase() : "";
-  const source = typeof record.source === "string" ? record.source.trim() : "";
+  for (const key of Object.keys(record)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return { ok: false, error: "Clé JSON interdite détectée." };
+    }
+  }
+
+  if (
+    typeof record.title !== "string" ||
+    typeof record.severity !== "string" ||
+    typeof record.source !== "string"
+  ) {
+    return {
+      ok: false,
+      error: "Les champs 'title', 'severity' et 'source' sont obligatoires (chaînes).",
+    };
+  }
+
+  if (CONTROL_CHARS_RE.test(record.title) || CONTROL_CHARS_RE.test(record.source)) {
+    return {
+      ok: false,
+      error: "Les caractères de contrôle (CRLF, NUL, etc.) sont interdits.",
+    };
+  }
+
+  const title = record.title.trim();
+  const severity = record.severity.trim().toUpperCase();
+  const source = record.source.trim();
 
   if (title.length < 3 || title.length > 120) {
     return {
