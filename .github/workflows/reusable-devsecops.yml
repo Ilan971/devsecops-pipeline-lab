@@ -1,0 +1,113 @@
+name: Reusable DevSecOps Gates
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: "Version Node.js pour SCA / tests"
+        required: false
+        type: string
+        default: "24"
+      working-directory:
+        description: "Répertoire du projet Node.js (ex: mon-api ou .)"
+        required: false
+        type: string
+        default: "."
+      sast-path:
+        description: "Chemin analysé par Semgrep SAST"
+        required: false
+        type: string
+        default: "."
+      audit-level:
+        description: "Seuil bloquant npm audit (moderate, high, critical)"
+        required: false
+        type: string
+        default: "high"
+      run-tests:
+        description: "Exécuter npm test si le projet dispose d'une suite de tests"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: "Reusable Gate 1 - Secret Scanning (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret detection (HEAD)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" \
+            zricethezav/gitleaks:v8.21.2 detect \
+            --source="/repo" \
+            --log-opts="HEAD" \
+            --verbose \
+            --redact
+
+  sast-semgrep:
+    name: "Reusable Gate 2 - SAST (Semgrep OWASP)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep SAST
+        env:
+          SAST_PATH: ${{ inputs.sast-path }}
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" \
+            semgrep/semgrep:latest semgrep scan \
+            --config p/security-audit \
+            --config p/javascript \
+            --config p/typescript \
+            --config p/owasp-top-ten \
+            --error \
+            "/src/${SAST_PATH}"
+
+  sca-and-tests:
+    name: "Reusable Gate 3 - SCA (npm audit) & Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: SCA - npm audit (production dependencies)
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          AUDIT_LEVEL: ${{ inputs.audit-level }}
+        run: npm audit --omit=dev --audit-level="${AUDIT_LEVEL}"
+
+      - name: Run automated tests (optional)
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          npm ci
+          npm test
+
+  iac-config-audit:
+    name: "Reusable Gate 4 - Audit IaC & Conteneurs (Trivy Config)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy misconfiguration scan
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace:ro" \
+            ghcr.io/aquasecurity/trivy:latest config \
+            --severity CRITICAL,HIGH \
+            --exit-code 1 \
+            /workspace

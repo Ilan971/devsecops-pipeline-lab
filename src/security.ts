@@ -4,6 +4,7 @@ export const MAX_BODY_BYTES = 10 * 1024; // 10 Ko max (anti-DoS)
 export const MAX_INCIDENTS = 1_000; // Borne mémoire anti-OOM (conteneur 128 Mo)
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const RATE_LIMIT_MAX_REQUESTS = 100;
+export const AUTH_RATE_LIMIT_MAX_REQUESTS = 10; // Anti-bruteforce strict sur /auth/token
 const MAX_RATE_KEYS = 10_000;
 
 interface RateEntry {
@@ -14,7 +15,7 @@ interface RateEntry {
 const rateStore = new Map<string, RateEntry>();
 
 // Caractères de contrôle ASCII (prévention log injection / CRLF injection)
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+export const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
@@ -41,17 +42,61 @@ export function applySecurityHeaders(res: ServerResponse): void {
 }
 
 /**
- * Rate limiting borné en mémoire par adresse IP (anti-abus & anti-OOM).
+ * CORS strict par liste blanche exacte (jamais de wildcard *, jamais de endsWith('.vercel.app')).
+ * Retourne false si l'en-tête Origin est présent mais non autorisé.
  */
-export function checkRateLimit(clientIp: string): {
+export function applyStrictCors(
+  req: IncomingMessage,
+  res: ServerResponse,
+  allowedOrigins: ReadonlySet<string>
+): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+
+  if (!allowedOrigins.has(origin)) {
+    return false;
+  }
+
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("Access-Control-Max-Age", "600");
+  return true;
+}
+
+export function parseAllowedOrigins(raw: string | undefined): Set<string> {
+  if (!raw || raw.trim().length === 0) return new Set();
+  const origins = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore les origines malformées
+    }
+  }
+  return origins;
+}
+
+/**
+ * Rate limiting borné en mémoire par clé (IP ou IP + scope auth).
+ */
+export function checkRateLimit(
+  bucketKey: string,
+  maxRequests = RATE_LIMIT_MAX_REQUESTS
+): {
   allowed: boolean;
   remaining: number;
   retryAfterSeconds: number;
 } {
   const now = Date.now();
 
-  // Purge défensive si le store atteint son plafond mémoire
-  if (rateStore.size >= MAX_RATE_KEYS && !rateStore.has(clientIp)) {
+  if (rateStore.size >= MAX_RATE_KEYS && !rateStore.has(bucketKey)) {
     for (const [key, entry] of rateStore) {
       if (now > entry.resetAt) rateStore.delete(key);
     }
@@ -61,21 +106,21 @@ export function checkRateLimit(clientIp: string): {
     }
   }
 
-  const current = rateStore.get(clientIp);
+  const current = rateStore.get(bucketKey);
 
   if (!current || now > current.resetAt) {
-    rateStore.set(clientIp, {
+    rateStore.set(bucketKey, {
       count: 1,
       resetAt: now + RATE_LIMIT_WINDOW_MS,
     });
     return {
       allowed: true,
-      remaining: RATE_LIMIT_MAX_REQUESTS - 1,
+      remaining: maxRequests - 1,
       retryAfterSeconds: 0,
     };
   }
 
-  if (current.count >= RATE_LIMIT_MAX_REQUESTS) {
+  if (current.count >= maxRequests) {
     return {
       allowed: false,
       remaining: 0,
@@ -86,7 +131,7 @@ export function checkRateLimit(clientIp: string): {
   current.count += 1;
   return {
     allowed: true,
-    remaining: RATE_LIMIT_MAX_REQUESTS - current.count,
+    remaining: maxRequests - current.count,
     retryAfterSeconds: 0,
   };
 }

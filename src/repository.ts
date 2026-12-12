@@ -14,6 +14,7 @@ export interface SecurityIncident {
 export interface IncidentRepository {
   readonly backend: "postgresql" | "memory";
   list(): Promise<SecurityIncident[]>;
+  getById(id: string): Promise<SecurityIncident | null>;
   create(input: IncidentInput, createdBy: string): Promise<SecurityIncident>;
   deleteById(id: string): Promise<boolean>;
   healthCheck(): Promise<boolean>;
@@ -38,6 +39,10 @@ export class InMemoryIncidentRepository implements IncidentRepository {
 
   async list(): Promise<SecurityIncident[]> {
     return [...this.items].reverse();
+  }
+
+  async getById(id: string): Promise<SecurityIncident | null> {
+    return this.items.find((item) => item.id === id) ?? null;
   }
 
   async create(input: IncidentInput, createdBy: string): Promise<SecurityIncident> {
@@ -81,6 +86,20 @@ interface IncidentRow {
   created_at: Date | string;
 }
 
+function mapRow(row: IncidentRow): SecurityIncident {
+  return {
+    id: row.id,
+    title: row.title,
+    severity: row.severity,
+    source: row.source,
+    createdBy: row.created_by,
+    createdAt:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at),
+  };
+}
+
 /**
  * Dépôt PostgreSQL 16 avec requêtes 100 % paramétrées ($1..$5) contre les injections SQL.
  */
@@ -96,6 +115,20 @@ export class PostgresIncidentRepository implements IncidentRepository {
       connectionTimeoutMillis: 5_000,
       ssl: useSsl ? { rejectUnauthorized: true } : false,
     });
+
+    // Empêche un crash Node.js non géré si PostgreSQL redémarre ou coupe une connexion inactive
+    this.pool.on("error", (err) => {
+      if (process.env.NODE_ENV !== "test") {
+        process.stderr.write(
+          `${JSON.stringify({
+            timestamp: new Date().toISOString(),
+            level: "ERROR",
+            event: "pg_pool_idle_error",
+            code: (err as { code?: string }).code ?? "UNKNOWN",
+          })}\n`
+        );
+      }
+    });
   }
 
   async list(): Promise<SecurityIncident[]> {
@@ -106,18 +139,17 @@ export class PostgresIncidentRepository implements IncidentRepository {
        LIMIT $1`,
       [MAX_INCIDENTS]
     );
+    return result.rows.map(mapRow);
+  }
 
-    return result.rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      severity: row.severity,
-      source: row.source,
-      createdBy: row.created_by,
-      createdAt:
-        row.created_at instanceof Date
-          ? row.created_at.toISOString()
-          : String(row.created_at),
-    }));
+  async getById(id: string): Promise<SecurityIncident | null> {
+    const result = await this.pool.query<IncidentRow>(
+      `SELECT id, title, severity, source, created_by, created_at
+       FROM incidents
+       WHERE id = $1`,
+      [id]
+    );
+    return result.rows[0] ? mapRow(result.rows[0]) : null;
   }
 
   async create(input: IncidentInput, createdBy: string): Promise<SecurityIncident> {
@@ -128,19 +160,7 @@ export class PostgresIncidentRepository implements IncidentRepository {
        RETURNING id, title, severity, source, created_by, created_at`,
       [id, input.title, input.severity, input.source, createdBy]
     );
-
-    const row = result.rows[0];
-    return {
-      id: row.id,
-      title: row.title,
-      severity: row.severity,
-      source: row.source,
-      createdBy: row.created_by,
-      createdAt:
-        row.created_at instanceof Date
-          ? row.created_at.toISOString()
-          : String(row.created_at),
-    };
+    return mapRow(result.rows[0]);
   }
 
   async deleteById(id: string): Promise<boolean> {

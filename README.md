@@ -42,10 +42,10 @@ flowchart LR
 ## Sécurité applicative, Base de données & Infrastructure IaC
 
 ### 1. Application & IAM (`src/`)
-* **Authentification JWT HS256 (natif `node:crypto`) :** tokens courte durée (`15 min`), rejet explicite des attaques `alg: none` et de confusion d'algorithme, vérification en temps constant (`timingSafeEqual`), `JWT_SECRET` obligatoire par variable d'environnement (fail-closed).
-* **Contrôle d'accès RBAC :** `GET /health` public ; `GET`/`POST /api/v1/incidents` réservés aux utilisateurs authentifiés (`ANALYST` ou `ADMIN`, sinon `401`) ; `DELETE /api/v1/incidents/:id` strictement réservé au rôle **`ADMIN`** (`403 Forbidden` pour `ANALYST`).
-* **Persistance PostgreSQL 16 (`src/repository.ts`, `db/init.sql`) :** driver officiel `pg`, requêtes **100 % paramétrées (`$1..$5`)** contre les injections SQL, support TLS (`DATABASE_SSL`), repli mémoire borné pour tests rapides.
-* **En-têtes OWASP & Anti-Abus :** `CSP`, `HSTS`, `X-Frame-Options: DENY`, `nosniff`, `Permissions-Policy`, rejet `415` (`Content-Type`), `405` (`Allow`), `413` (> 10 Ko), rejet CRLF/NUL/Prototype Pollution, Rate Limiting borné (`100 req/min` → `429` + `Retry-After`), timeouts anti-Slowloris.
+* **Authentification JWT HS256 (natif `node:crypto`) :** tokens courte durée (`15 min`), rejet explicite des attaques `alg: none`, des tokens futurs (`iat > now + 30s`) et de confusion d'algorithme, vérification en temps constant (`timingSafeEqual`), `JWT_SECRET` obligatoire par variable d'environnement (fail-closed).
+* **Contrôle d'accès RBAC :** `GET /health` public ; `GET`/`POST /api/v1/incidents` et `GET /api/v1/incidents/:id` réservés aux utilisateurs authentifiés (`ANALYST` ou `ADMIN`, sinon `401`) ; `DELETE /api/v1/incidents/:id` strictement réservé au rôle **`ADMIN`** (`403 Forbidden` pour `ANALYST`).
+* **Persistance PostgreSQL 16 (`src/repository.ts`, `db/init.sql`) :** driver officiel `pg`, requêtes **100 % paramétrées (`$1..$5`)** contre les injections SQL, gestion des déconnexions inactives (`pool.on("error")`), support TLS (`DATABASE_SSL`), repli mémoire borné pour tests rapides.
+* **En-têtes OWASP, CORS strict & Anti-Abus :** `CSP`, `HSTS`, `X-Frame-Options: DENY`, `nosniff`, `Permissions-Policy`, **CORS par liste blanche exacte** (`ALLOWED_ORIGINS`, sans wildcard `*`), rejet `415` (`Content-Type`), `405` (`Allow`), `413` (> 10 Ko), rejet CRLF/NUL/Prototype Pollution, Rate Limiting borné (`100 req/min` global + **`10 req/min` anti-bruteforce sur `/api/v1/auth/token`** → `429` + `Retry-After`), timeouts anti-Slowloris et arrêt propre `SIGTERM`/`SIGINT`.
 
 ### 2. Infrastructure as Code (`infra/terraform/`) & Conteneur (`Dockerfile`, `docker-compose.yml`)
 * **Module Terraform AWS (`eu-west-3` Paris) :** VPC cloisonné en 3 tiers (*Public ALB* / *Privé App* / *Isolé DB*), Security Group par défaut verrouillé, **VPC Flow Logs chiffrés KMS**, **RDS PostgreSQL 16 Multi-AZ** sans IP publique (`publicly_accessible = false`), `rds.force_ssl = 1`, chiffrement **KMS avec rotation annuelle**, mot de passe géré par **AWS Secrets Manager** (`manage_master_user_password = true`), authentification IAM activée.
@@ -53,16 +53,40 @@ flowchart LR
 
 ---
 
-## Démarrage rapide en local
+## Démarrage rapide au quotidien (Local & Docker)
 
 ```bash
-# 1. Installer les dépendances verrouillées et lancer les tests (mémoire)
+# 1. Installer les dépendances verrouillées et lancer les tests de sécurité (mémoire)
 npm ci
 npm test
 
-# 2. (Optionnel, avec Docker) Lancer la stack complète API durcie + PostgreSQL 16 isolé
-cp .env.example .env   # puis définir des mots de passe forts dans .env
+# 2. Démarrer l'API directement avec Node.js 24 (charge automatiquement .env)
+cp .env.example .env   # puis définir un JWT_SECRET (>= 32 caractères) et des mots de passe forts
+npm start
+
+# 3. (Optionnel, avec Docker) Lancer la stack complète API durcie + PostgreSQL 16 isolé
 docker compose up --build
+```
+
+---
+
+## Réutiliser cette usine DevSecOps dans un autre dépôt (ex. `SAE403_website`)
+
+Ce dépôt expose un **workflow réutilisable** (`.github/workflows/reusable-devsecops.yml`) que tu peux appeler en 10 lignes depuis n'importe quel autre projet Node.js / TypeScript / Vue / React :
+
+```yaml
+name: DevSecOps Security Gates
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  security-api:
+    uses: Ilan971/devsecops-pipeline-lab/.github/workflows/reusable-devsecops.yml@main
+    with:
+      working-directory: mon-api
+      sast-path: mon-api
+      audit-level: high
 ```
 
 ---
@@ -70,7 +94,7 @@ docker compose up --build
 ## Preuves d'exécution CI/CD vérifiées (GitHub Actions)
 
 * **Branche `main` (100 % verte — 7/7 portes validées) :**
-  * Tests d'intégration réels sur **PostgreSQL 16** + validation **Terraform 1.9** + **Trivy IaC** + audit conteneur (`uid=10001`, `CapEff=0000000000000000`, `read-only`) + **DAST OWASP ZAP** + **0 CVE `CRITICAL/HIGH` fixable** + **SBOM CycloneDX** archivé.
+  * Image durcie **`247 MB`** (`uid=10001(appuser)`, `CapEff=0000000000000000`, `read-only rootfs`, sans `npm/yarn/curl`), tests d'intégration réels sur **PostgreSQL 16**, validation **Terraform 1.9** + **Trivy IaC**, **DAST OWASP ZAP** (`dast-owasp-zap-report`), **0 CVE `CRITICAL/HIGH` fixable**, et **SBOM CycloneDX** (`sbom-cyclonedx`) archivé.
   * Voir les runs : [GitHub Actions — `main`](https://github.com/Ilan971/devsecops-pipeline-lab/actions)
 * **Pull Request #1 de démonstration (blocage prouvé en rouge) :**
   * Branche `demo/security-gate-test` contenant volontairement un secret synthétique et des failles SAST (`eval`, `child_process.exec`, `md5`, `RegExp` dynamique) — voir [`docs/demo-pr-scenario.md`](./docs/demo-pr-scenario.md).

@@ -9,8 +9,11 @@ import {
 import { InMemoryIncidentRepository, type IncidentRepository } from "./repository.ts";
 import {
   applySecurityHeaders,
+  applyStrictCors,
   assertJsonContentType,
+  AUTH_RATE_LIMIT_MAX_REQUESTS,
   checkRateLimit,
+  CONTROL_CHARS_RE,
   InvalidJsonError,
   PayloadTooLargeError,
   readJsonBody,
@@ -21,6 +24,7 @@ import {
 export interface AppOptions {
   auth: AuthConfig;
   repository?: IncidentRepository;
+  allowedOrigins?: ReadonlySet<string>;
 }
 
 const UUID_V4_RE =
@@ -52,9 +56,11 @@ function logEvent(
 export function createApp(options: AppOptions): Server {
   const repository = options.repository ?? new InMemoryIncidentRepository();
   const { auth } = options;
+  const allowedOrigins: ReadonlySet<string> = options.allowedOrigins ?? new Set();
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     applySecurityHeaders(res);
+    const corsAllowed = applyStrictCors(req, res, allowedOrigins);
 
     const clientIp = req.socket.remoteAddress ?? "unknown";
     const rate = checkRateLimit(clientIp);
@@ -68,6 +74,19 @@ export function createApp(options: AppOptions): Server {
     }
 
     const method = req.method ?? "GET";
+    if (method === "OPTIONS") {
+      if (!req.headers.origin || !corsAllowed) {
+        logEvent("WARN", "cors_preflight_rejected", {
+          clientIp,
+          origin: req.headers.origin ?? "missing",
+        });
+        sendJson(res, 403, { error: "Origine CORS non autorisée." });
+        return;
+      }
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
     let pathname: string;
     try {
       pathname = new URL(req.url ?? "/", "http://localhost").pathname;
@@ -112,6 +131,18 @@ export function createApp(options: AppOptions): Server {
           sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
           return;
         }
+
+        const authRate = checkRateLimit(`auth:${clientIp}`, AUTH_RATE_LIMIT_MAX_REQUESTS);
+        res.setHeader("X-RateLimit-Remaining", String(authRate.remaining));
+        if (!authRate.allowed) {
+          res.setHeader("Retry-After", String(authRate.retryAfterSeconds));
+          logEvent("WARN", "auth_rate_limit_exceeded", { clientIp });
+          sendJson(res, 429, {
+            error: "Trop de tentatives d'authentification. Réessayez plus tard.",
+          });
+          return;
+        }
+
         assertJsonContentType(req);
         const rawBody = await readJsonBody(req);
         if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
@@ -119,8 +150,17 @@ export function createApp(options: AppOptions): Server {
           return;
         }
         const { username, password } = rawBody as Record<string, unknown>;
-        if (typeof username !== "string" || typeof password !== "string") {
-          sendJson(res, 400, { error: "Champs 'username' et 'password' requis." });
+        if (
+          typeof username !== "string" ||
+          typeof password !== "string" ||
+          username.length === 0 ||
+          password.length === 0 ||
+          username.length > 128 ||
+          password.length > 128 ||
+          CONTROL_CHARS_RE.test(username) ||
+          CONTROL_CHARS_RE.test(password)
+        ) {
+          sendJson(res, 400, { error: "Champs 'username' et 'password' invalides." });
           return;
         }
 
@@ -150,7 +190,14 @@ export function createApp(options: AppOptions): Server {
       // -----------------------------------------------------------------------
       // Protégé par JWT + RBAC : /api/v1/incidents et /api/v1/incidents/:id
       // -----------------------------------------------------------------------
-      if (pathname === "/api/v1/incidents" || pathname.startsWith("/api/v1/incidents/")) {
+      const isIncidentsCollection = pathname === "/api/v1/incidents";
+      const incidentIdSegment = pathname.startsWith("/api/v1/incidents/")
+        ? pathname.slice("/api/v1/incidents/".length)
+        : "";
+      const isIncidentItem =
+        incidentIdSegment.length > 0 && !incidentIdSegment.includes("/");
+
+      if (isIncidentsCollection || isIncidentItem) {
         const token = extractBearerToken(req.headers.authorization);
         const claims = token ? verifyJwt(token, auth.jwtSecret) : null;
 
@@ -161,7 +208,7 @@ export function createApp(options: AppOptions): Server {
           return;
         }
 
-        if (pathname === "/api/v1/incidents") {
+        if (isIncidentsCollection) {
           if (method === "GET") {
             const items = await repository.list();
             sendJson(res, 200, { count: items.length, items });
@@ -198,38 +245,51 @@ export function createApp(options: AppOptions): Server {
           return;
         }
 
-        // DELETE /api/v1/incidents/:id — réservé au rôle ADMIN (RBAC strict)
-        const idSegment = pathname.slice("/api/v1/incidents/".length);
-        if (method !== "DELETE") {
-          res.setHeader("Allow", "DELETE");
-          sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
+        // GET /api/v1/incidents/:id (ANALYST ou ADMIN) et DELETE (ADMIN uniquement)
+        if (method === "GET") {
+          if (!UUID_V4_RE.test(incidentIdSegment)) {
+            sendJson(res, 400, { error: "Identifiant UUID invalide." });
+            return;
+          }
+          const found = await repository.getById(incidentIdSegment);
+          if (!found) {
+            sendJson(res, 404, { error: "Incident introuvable." });
+            return;
+          }
+          sendJson(res, 200, found);
           return;
         }
 
-        if (claims.role !== "ADMIN") {
-          logEvent("WARN", "rbac_forbidden", {
-            sub: claims.sub,
-            role: claims.role,
-            action: "DELETE_INCIDENT",
-          });
-          sendJson(res, 403, { error: "Accès refusé : rôle ADMIN requis." });
+        if (method === "DELETE") {
+          if (claims.role !== "ADMIN") {
+            logEvent("WARN", "rbac_forbidden", {
+              sub: claims.sub,
+              role: claims.role,
+              action: "DELETE_INCIDENT",
+            });
+            sendJson(res, 403, { error: "Accès refusé : rôle ADMIN requis." });
+            return;
+          }
+
+          if (!UUID_V4_RE.test(incidentIdSegment)) {
+            sendJson(res, 400, { error: "Identifiant UUID invalide." });
+            return;
+          }
+
+          const deleted = await repository.deleteById(incidentIdSegment);
+          if (!deleted) {
+            sendJson(res, 404, { error: "Incident introuvable." });
+            return;
+          }
+
+          logEvent("INFO", "incident_deleted", { id: incidentIdSegment, deletedBy: claims.sub });
+          res.statusCode = 204;
+          res.end();
           return;
         }
 
-        if (!UUID_V4_RE.test(idSegment)) {
-          sendJson(res, 400, { error: "Identifiant UUID invalide." });
-          return;
-        }
-
-        const deleted = await repository.deleteById(idSegment);
-        if (!deleted) {
-          sendJson(res, 404, { error: "Incident introuvable." });
-          return;
-        }
-
-        logEvent("INFO", "incident_deleted", { id: idSegment, deletedBy: claims.sub });
-        res.statusCode = 204;
-        res.end();
+        res.setHeader("Allow", "GET, DELETE");
+        sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
         return;
       }
 

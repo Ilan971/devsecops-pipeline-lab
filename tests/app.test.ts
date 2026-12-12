@@ -1,10 +1,16 @@
 import { describe, it, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
+import { createHmac } from "node:crypto";
 import { createApp } from "../src/app.ts";
 import { createJwt, verifyJwt, type AuthConfig } from "../src/auth.ts";
 import { createRepositoryFromEnv } from "../src/repository.ts";
-import { RATE_LIMIT_MAX_REQUESTS, resetRateLimitStore } from "../src/security.ts";
+import {
+  AUTH_RATE_LIMIT_MAX_REQUESTS,
+  parseAllowedOrigins,
+  RATE_LIMIT_MAX_REQUESTS,
+  resetRateLimitStore,
+} from "../src/security.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -24,7 +30,8 @@ const authConfig: AuthConfig = {
 };
 
 const repository = createRepositoryFromEnv();
-const server = createApp({ auth: authConfig, repository });
+const allowedOrigins = parseAllowedOrigins("http://localhost:5173,https://app.example.fr");
+const server = createApp({ auth: authConfig, repository, allowedOrigins });
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address() as AddressInfo;
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -168,6 +175,23 @@ describe(`API REST Sécurisée (${repository.backend}) — Auth JWT, RBAC, AppSe
     const listBody = (await listRes.json()) as { items: Array<{ id: string }> };
     assert.ok(listBody.items.some((i) => i.id === created.id));
 
+    // GET /api/v1/incidents/:id retourne l'incident exact (ANALYST autorisé)
+    const getOneRes = await fetch(`${baseUrl}/api/v1/incidents/${created.id}`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(getOneRes.status, 200);
+    const fetched = (await getOneRes.json()) as { id: string; title: string };
+    assert.equal(fetched.id, created.id);
+    assert.equal(fetched.title, "Tentative brute-force SSH bloquée par Fail2ban");
+
+    // Méthode PUT sur /api/v1/incidents/:id -> 405 Allow: GET, DELETE
+    const putItemRes = await fetch(`${baseUrl}/api/v1/incidents/${created.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(putItemRes.status, 405);
+    assert.equal(putItemRes.headers.get("allow"), "GET, DELETE");
+
     // ANALYST ne peut pas supprimer -> 403 Forbidden
     const forbidRes = await fetch(`${baseUrl}/api/v1/incidents/${created.id}`, {
       method: "DELETE",
@@ -183,7 +207,12 @@ describe(`API REST Sécurisée (${repository.backend}) — Auth JWT, RBAC, AppSe
     });
     assert.equal(delRes.status, 204);
 
-    // Deuxième suppression du même ID -> 404
+    // Lecture ou deuxième suppression du même ID -> 404
+    const getDeleted = await fetch(`${baseUrl}/api/v1/incidents/${created.id}`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(getDeleted.status, 404);
+
     const delAgain = await fetch(`${baseUrl}/api/v1/incidents/${created.id}`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${adminToken}` },
@@ -191,13 +220,112 @@ describe(`API REST Sécurisée (${repository.backend}) — Auth JWT, RBAC, AppSe
     assert.equal(delAgain.status, 404);
   });
 
-  it("DELETE /api/v1/incidents/:id rejette un ID non-UUID (400)", async () => {
+  it("GET & DELETE /api/v1/incidents/:id rejettent un ID non-UUID (400) et gèrent le slash final (404)", async () => {
     const adminToken = await getToken("admin", ADMIN_PASS);
-    const res = await fetch(`${baseUrl}/api/v1/incidents/not-a-valid-uuid`, {
+
+    const badGet = await fetch(`${baseUrl}/api/v1/incidents/not-a-valid-uuid`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(badGet.status, 400);
+
+    const badDel = await fetch(`${baseUrl}/api/v1/incidents/not-a-valid-uuid`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${adminToken}` },
     });
-    assert.equal(res.status, 400);
+    assert.equal(badDel.status, 400);
+
+    for (const oddPath of ["/api/v1/incidents/", "/api/v1/incidents/a/b"]) {
+      const res = await fetch(`${baseUrl}${oddPath}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(res.status, 404);
+    }
+  });
+
+  it("Rejette un JWT émis dans le futur (iat > now + 30s) et les identifiants malformés (400)", async () => {
+    const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+    const now = Math.floor(Date.now() / 1000);
+    const futurePayload = Buffer.from(
+      JSON.stringify({
+        sub: "admin",
+        role: "ADMIN",
+        iss: "devsecops-pipeline-lab",
+        aud: "incident-api",
+        iat: now + 120,
+        exp: now + 900,
+      })
+    ).toString("base64url");
+    const sig = createHmac("sha256", TEST_JWT_SECRET)
+      .update(`${header}.${futurePayload}`)
+      .digest("base64url");
+    const futureToken = `${header}.${futurePayload}.${sig}`;
+
+    const futureRes = await fetch(`${baseUrl}/api/v1/incidents`, {
+      headers: { Authorization: `Bearer ${futureToken}` },
+    });
+    assert.equal(futureRes.status, 401);
+
+    for (const badCreds of [
+      { username: "", password: "abc" },
+      { username: "admin\r\nforged", password: "abc" },
+      { username: "a".repeat(200), password: "abc" },
+    ]) {
+      const res = await fetch(`${baseUrl}/api/v1/auth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(badCreds),
+      });
+      assert.equal(res.status, 400);
+    }
+  });
+
+  it("CORS strict par liste blanche : autorise localhost:5173 et bloque les domaines usurpés", async () => {
+    const okPreflight = await fetch(`${baseUrl}/api/v1/incidents`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:5173" },
+    });
+    assert.equal(okPreflight.status, 204);
+    assert.equal(okPreflight.headers.get("access-control-allow-origin"), "http://localhost:5173");
+    assert.equal(okPreflight.headers.get("vary"), "Origin");
+
+    for (const evilOrigin of [
+      "http://localhost.evil.com",
+      "https://evil.vercel.app",
+      "http://localhost:5173.attacker.tld",
+    ]) {
+      const badPreflight = await fetch(`${baseUrl}/api/v1/incidents`, {
+        method: "OPTIONS",
+        headers: { Origin: evilOrigin },
+      });
+      assert.equal(badPreflight.status, 403);
+      assert.equal(badPreflight.headers.get("access-control-allow-origin"), null);
+
+      const badGet = await fetch(`${baseUrl}/health`, {
+        headers: { Origin: evilOrigin },
+      });
+      assert.equal(badGet.status, 200);
+      assert.equal(badGet.headers.get("access-control-allow-origin"), null);
+    }
+  });
+
+  it("Anti-bruteforce dédié sur /api/v1/auth/token (429 après 10 tentatives/min)", async () => {
+    for (let i = 0; i < AUTH_RATE_LIMIT_MAX_REQUESTS; i++) {
+      const res = await fetch(`${baseUrl}/api/v1/auth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: `wrong-${i}` }),
+      });
+      assert.equal(res.status, 401);
+    }
+
+    const blocked = await fetch(`${baseUrl}/api/v1/auth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", password: ADMIN_PASS }),
+    });
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.headers.get("x-ratelimit-remaining"), "0");
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
   });
 
   // ---------------------------------------------------------------------------

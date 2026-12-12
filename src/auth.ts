@@ -26,6 +26,7 @@ export interface AuthConfig {
 const JWT_ISSUER = "devsecops-pipeline-lab";
 const JWT_AUDIENCE = "incident-api";
 const DEFAULT_TTL_SECONDS = 900; // 15 minutes (short-lived access token)
+const MAX_CLOCK_SKEW_SECONDS = 30;
 const VALID_ROLES: ReadonlySet<string> = new Set(["ANALYST", "ADMIN"]);
 
 function base64UrlEncode(input: string | Buffer): string {
@@ -81,7 +82,7 @@ export function createJwt(
  * Vérifie strictement un JWT HS256 :
  * - Rejette alg=none ou tout algorithme différent de HS256
  * - Vérifie la signature HMAC-SHA256 en temps constant
- * - Vérifie exp, iss, aud et rôle RBAC autorisé
+ * - Vérifie exp, iat (rejet des tokens antidatés dans le futur), iss, aud et rôle RBAC
  */
 export function verifyJwt(token: string, secret: string): JwtClaims | null {
   const parts = token.split(".");
@@ -125,12 +126,16 @@ export function verifyJwt(token: string, secret: string): JwtClaims | null {
   if (
     typeof claims.sub !== "string" ||
     claims.sub.length < 2 ||
+    claims.sub.length > 64 ||
     typeof claims.role !== "string" ||
     !VALID_ROLES.has(claims.role) ||
     claims.iss !== JWT_ISSUER ||
     claims.aud !== JWT_AUDIENCE ||
     typeof claims.iat !== "number" ||
+    !Number.isFinite(claims.iat) ||
+    claims.iat > now + MAX_CLOCK_SKEW_SECONDS ||
     typeof claims.exp !== "number" ||
+    !Number.isFinite(claims.exp) ||
     claims.exp <= now
   ) {
     return null;

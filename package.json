@@ -1,21 +1,21 @@
 {
   "name": "devsecops-pipeline-lab",
-  "version": "1.0.0",
-  "description": "API REST TypeScript/Node.js zéro-dépendance sécurisée avec usine logicielle DevSecOps (GitHub Actions, Gitleaks, Semgrep, Docker durci, Trivy, SBOM CycloneDX).",
+  "version": "1.1.0",
+  "description": "API REST TypeScript/Node.js + PostgreSQL 16 + JWT/RBAC sécurisée avec usine logicielle DevSecOps réutilisable (GitHub Actions, Gitleaks, Semgrep, Terraform, Docker durci, Trivy, OWASP ZAP, SBOM CycloneDX).",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"
   },
   "scripts": {
-    "start": "node src/server.ts",
+    "start": "node --env-file-if-exists=.env src/server.ts",
     "test": "node --test tests/app.test.ts"
   },
   "author": "Ilan Molia",
   "license": "MIT",
   "dependencies": {
-    "pg": "^8.23.1"
+    "pg": "^8.16.3"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.16.0"
   }
 }
