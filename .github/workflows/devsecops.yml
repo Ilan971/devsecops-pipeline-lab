@@ -120,7 +120,7 @@ jobs:
             devsecops-pipeline-lab:ci
           sleep 2
           echo "UID runtime : $(docker exec api-smoke id)"
-          curl -fsS -I http://127.0.0.1:3000/health
+          curl -fsS -i http://127.0.0.1:3000/health
           docker rm -f api-smoke
 
       - name: "Gate 5a - Block on fixable CRITICAL/HIGH CVEs (Trivy Image)"

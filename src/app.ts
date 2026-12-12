@@ -69,12 +69,19 @@ export function createApp(): Server {
     const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
 
     try {
-      if (method === "GET" && pathname === "/health") {
-        sendJson(res, 200, {
+      if ((method === "GET" || method === "HEAD") && pathname === "/health") {
+        const body = {
           status: "ok",
           service: "devsecops-pipeline-lab",
           uptimeSeconds: Math.floor(process.uptime()),
-        });
+        };
+        if (method === "HEAD") {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end();
+          return;
+        }
+        sendJson(res, 200, body);
         return;
       }
 
