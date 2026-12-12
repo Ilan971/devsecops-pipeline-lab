@@ -1,5 +1,8 @@
 # Usine Logicielle DevSecOps « Zéro Confiance » (`devsecops-pipeline-lab`)
 
+[![DevSecOps CI/CD Pipeline](https://github.com/Ilan971/devsecops-pipeline-lab/actions/workflows/devsecops.yml/badge.svg?branch=main)](https://github.com/Ilan971/devsecops-pipeline-lab/actions/workflows/devsecops.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 Projet d'ingénierie **DevSecOps, AppSec, IaC & Supply Chain Security** démontrant l'industrialisation sécurisée d'une **API REST TypeScript / Node.js 24** avec persistance **PostgreSQL 16**, authentification **JWT HS256 + RBAC (`ANALYST` / `ADMIN`)**, module **Terraform IaC cloisonné** (VPC 3-tiers + RDS privé chiffré KMS), conteneurisation **Docker durcie non-root**, **DAST OWASP ZAP**, et génération de **SBOM CycloneDX**.
 
 ---
@@ -99,6 +102,9 @@ jobs:
 * **Pull Request #1 de démonstration (blocage prouvé en rouge) :**
   * Branche `demo/security-gate-test` contenant volontairement un secret synthétique et des failles SAST (`eval`, `child_process.exec`, `md5`, `RegExp` dynamique) — voir [`docs/demo-pr-scenario.md`](./docs/demo-pr-scenario.md).
   * Résultat vérifié sur [Run PR #1 (échec attendu)](https://github.com/Ilan971/devsecops-pipeline-lab/actions/runs/48967011620) : **Gate 1 (Gitleaks)** ❌ et **Gate 3 (Semgrep OWASP)** ❌ coupent net le pipeline et **annulent automatiquement le build Docker, le DAST et le SBOM** 🚫.
+* **Adoption réelle sur un 2e dépôt applicatif ([`Ilan971/SAE403_website`](https://github.com/Ilan971/SAE403_website)) :**
+  * Cette usine réutilisable (`reusable-devsecops.yml`) protège désormais mon projet full-stack **Express / Prisma / Vue 3** (`mon-api` + `mon-front-backoffice`), après remédiation complète de l'audit de sécurité (suppression fallback JWT en dur, correction IDOR notes/documents & dashboard enseignant, filtrage strict des uploads anti-Stored XSS, CORS par liste blanche exacte, en-têtes OWASP + rate-limiting, et **46 → 0 vulnérabilité npm `HIGH/CRITICAL` en prod**).
+  * Résultat vérifié : [**8/8 portes vertes en 29 s** sur Run #1 (`SAE403_website`)](https://github.com/Ilan971/SAE403_website/actions/runs/48985292588) ✅.
 
 ---
 
