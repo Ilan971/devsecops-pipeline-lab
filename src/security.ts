@@ -50,14 +50,22 @@ export function applyStrictCors(
   res: ServerResponse,
   allowedOrigins: ReadonlySet<string>
 ): boolean {
-  const origin = req.headers.origin;
-  if (!origin) return true;
+  const requestOrigin = req.headers.origin;
+  if (!requestOrigin) return true;
 
-  if (!allowedOrigins.has(origin)) {
+  // Sélectionne la chaîne issue de la configuration serveur (ne jamais refléter directement req.headers.origin)
+  let trustedOrigin: string | undefined;
+  for (const configured of allowedOrigins) {
+    if (configured === requestOrigin) {
+      trustedOrigin = configured;
+      break;
+    }
+  }
+  if (!trustedOrigin) {
     return false;
   }
 
-  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Access-Control-Allow-Origin", trustedOrigin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
