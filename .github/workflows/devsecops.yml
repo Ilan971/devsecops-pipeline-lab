@@ -106,8 +106,11 @@ jobs:
       - name: Build hardened multi-stage Docker image
         run: |
           docker build -t devsecops-pipeline-lab:ci .
-          echo "=== Taille de l'image durcie ==="
-          docker images devsecops-pipeline-lab:ci --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+          IMAGE_SIZE=$(docker images devsecops-pipeline-lab:ci --format "{{.Size}}")
+          echo "=== Taille de l'image durcie : $IMAGE_SIZE ==="
+          echo "### Image Docker durcie" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image : \`devsecops-pipeline-lab:ci\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Taille finale : **$IMAGE_SIZE** (multi-stage Alpine non-root, sans npm/yarn)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke test runtime (non-root user + /health endpoint)
         run: |
@@ -119,39 +122,45 @@ jobs:
             -p 127.0.0.1:3000:3000 \
             devsecops-pipeline-lab:ci
           sleep 2
-          echo "UID runtime : $(docker exec api-smoke id)"
+          RUNTIME_ID=$(docker exec api-smoke id)
+          echo "UID runtime : $RUNTIME_ID"
+          echo "- Utilisateur runtime : \`$RUNTIME_ID\`" >> "$GITHUB_STEP_SUMMARY"
           curl -fsS -i http://127.0.0.1:3000/health
           docker rm -f api-smoke
+
+      - name: Export Docker image archive (no docker.sock mount needed)
+        run: docker save devsecops-pipeline-lab:ci -o image.tar
 
       - name: "Gate 5a - Block on fixable CRITICAL/HIGH CVEs (Trivy Image)"
         run: |
           docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -v "${{ github.workspace }}:/work:ro" \
             ghcr.io/aquasecurity/trivy:latest image \
+            --input /work/image.tar \
             --severity CRITICAL,HIGH \
             --ignore-unfixed \
-            --exit-code 1 \
-            devsecops-pipeline-lab:ci
+            --exit-code 1
 
       - name: "Gate 5b - Report MEDIUM/LOW CVEs (non-blocking warning)"
         run: |
           docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -v "${{ github.workspace }}:/work:ro" \
             ghcr.io/aquasecurity/trivy:latest image \
+            --input /work/image.tar \
             --severity MEDIUM,LOW \
-            --exit-code 0 \
-            devsecops-pipeline-lab:ci
+            --exit-code 0
 
       - name: "Gate 6 - Generate CycloneDX SBOM (Supply Chain)"
         run: |
           docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro \
-            -v "${{ github.workspace }}:/out" \
+            -v "${{ github.workspace }}:/work" \
             ghcr.io/aquasecurity/trivy:latest image \
+            --input /work/image.tar \
             --format cyclonedx \
-            --output /out/sbom.cdx.json \
-            devsecops-pipeline-lab:ci
+            --output /work/sbom.cdx.json
+          rm -f image.tar
           ls -lh sbom.cdx.json
+          echo "- SBOM CycloneDX : généré (\`sbom.cdx.json\`)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@v4

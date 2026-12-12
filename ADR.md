@@ -16,8 +16,8 @@ Ce document recense les décisions d'architecture et d'arbitrage sécurité pris
 ## ADR-002 — Conteneurisation Multi-Stage `node:24-alpine` en utilisateur non-root
 
 * **Contexte :** Une image `node:24` Debian complète dépasse ~1 Go, embarque des dizaines d'utilitaires système (compilateurs, `curl`, `apt`) exploitables après compromission et s'exécute souvent en `root` par défaut.
-* **Décision :** Utiliser un build **multi-stage** (`verify` → `runtime`) basé sur `node:24-alpine`, exécuter `apk upgrade --no-cache`, créer un utilisateur dédié `appuser` (`UID 10001`), verrouiller `/app` en lecture seule et utiliser un `HEALTHCHECK` natif Node.js.
-* **Avantages :** Image finale très réduite (~130–160 Mo), disparition de l'exécution `root`, surface d'attaque OS minimale, et compatibilité directe avec `--read-only` et `--cap-drop ALL`.
+* **Décision :** Utiliser un build **multi-stage** (`verify` → `runtime`) basé sur `node:24-alpine`, exécuter `apk upgrade --no-cache`, supprimer les gestionnaires de paquets inutiles au runtime (`npm`, `npx`, `yarn`, `corepack`), créer un utilisateur dédié `appuser` (`UID 10001`), verrouiller `/app` en lecture seule et utiliser un `HEALTHCHECK` natif Node.js.
+* **Avantages :** Image finale très réduite, élimination des CVE liées aux dépendances internes de `npm`/`yarn`, disparition de l'exécution `root`, surface d'attaque OS minimale, et compatibilité directe avec `--read-only` et `--cap-drop ALL`.
 * **Limites :** Alpine utilise `musl` au lieu de `glibc`, ce qui peut nécessiter des ajustements si le projet devait intégrer des addons natifs C/C++. Une alternative encore plus minimale en production serait une image *Distroless* (`gcr.io/distroless/nodejs`).
 
 ---

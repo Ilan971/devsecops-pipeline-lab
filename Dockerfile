@@ -20,8 +20,16 @@ LABEL org.opencontainers.image.title="devsecops-pipeline-lab" \
       org.opencontainers.image.description="API REST TypeScript/Node.js durcie (multi-stage, non-root)" \
       org.opencontainers.image.authors="Ilan Molia"
 
-# Mise à jour des paquets système Alpine pour limiter les CVE connues
+# Mise à jour des paquets Alpine + suppression des gestionnaires de paquets inutiles au runtime (npm/yarn/corepack)
+# Réduit drastiquement la taille de l'image et élimine les CVE liées aux dépendances internes de npm/yarn
 RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules \
+              /usr/local/bin/npm \
+              /usr/local/bin/npx \
+              /usr/local/bin/corepack \
+              /usr/local/bin/yarn \
+              /usr/local/bin/yarnpkg \
+              /opt/yarn* \
     && addgroup -g 10001 -S appgroup \
     && adduser -u 10001 -S appuser -G appgroup -H -s /sbin/nologin
 
