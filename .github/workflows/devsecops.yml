@@ -28,6 +28,7 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/repo" \
             zricethezav/gitleaks:v8.21.2 detect \
             --source="/repo" \
+            --log-opts="HEAD" \
             --verbose \
             --redact
 
