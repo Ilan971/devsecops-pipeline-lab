@@ -64,6 +64,7 @@ jobs:
           docker run --rm -v "${{ github.workspace }}:/src" \
             semgrep/semgrep:latest semgrep scan \
             --config p/security-audit \
+            --config p/javascript \
             --config p/typescript \
             --config p/owasp-top-ten \
             --error \
