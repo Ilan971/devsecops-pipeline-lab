@@ -72,7 +72,7 @@ jobs:
             "/src/${SAST_PATH}"
 
   sca-and-tests:
-    name: "Reusable Gate 3 - SCA (npm audit) & Tests"
+    name: "Reusable Gate 3 - SCA (npm audit / Trivy FS) & Tests"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -83,11 +83,27 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
 
-      - name: SCA - npm audit (production dependencies)
+      - name: SCA - npm audit (Node.js) ou scan universel Trivy FS
         working-directory: ${{ inputs.working-directory }}
         env:
           AUDIT_LEVEL: ${{ inputs.audit-level }}
-        run: npm audit --omit=dev --audit-level="${AUDIT_LEVEL}"
+        run: |
+          if [ -f "package-lock.json" ]; then
+            echo "Manifeste Node.js verrouillé détecté -> npm audit (--omit=dev, seuil=${AUDIT_LEVEL})"
+            npm audit --omit=dev --audit-level="${AUDIT_LEVEL}"
+          elif [ -f "package.json" ]; then
+            echo "ERREUR Supply Chain : package.json détecté sans package-lock.json (dépendances non verrouillées)."
+            exit 1
+          else
+            echo "Aucun manifeste Node.js détecté -> bascule sur scan universel Trivy FS (SCA dépendances)"
+            docker run --rm \
+              -v "$(pwd):/workspace:ro" \
+              ghcr.io/aquasecurity/trivy:latest fs \
+              --scanners vuln \
+              --severity CRITICAL,HIGH \
+              --exit-code 1 \
+              /workspace
+          fi
 
       - name: Run automated tests (optional)
         if: ${{ inputs.run-tests }}
