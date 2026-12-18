@@ -8,6 +8,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 COPY src/ ./src/
+COPY public/ ./public/
 COPY tests/ ./tests/
 
 # Exécute la suite de tests (JWT, RBAC, AppSec, charge) pendant le build
@@ -22,7 +23,7 @@ RUN npm prune --omit=dev
 FROM node:24-alpine AS runtime
 
 LABEL org.opencontainers.image.title="devsecops-pipeline-lab" \
-      org.opencontainers.image.description="API REST TypeScript/Node.js + PostgreSQL + JWT/RBAC durcie (multi-stage, non-root)" \
+      org.opencontainers.image.description="API REST TypeScript/Node.js + Console Web DevSecOps + PostgreSQL + JWT/RBAC durcie (multi-stage, non-root)" \
       org.opencontainers.image.authors="Ilan Molia"
 
 # Mise à jour Alpine + suppression des gestionnaires de paquets inutiles au runtime
@@ -43,6 +44,7 @@ WORKDIR /app
 COPY --from=verify --chown=root:root /app/package.json ./package.json
 COPY --from=verify --chown=root:root /app/node_modules ./node_modules
 COPY --from=verify --chown=root:root /app/src ./src
+COPY --from=verify --chown=root:root /app/public ./public
 
 # Verrouillage en lecture seule du code et des dépendances
 RUN chmod -R a-w /app

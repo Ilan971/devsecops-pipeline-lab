@@ -1,4 +1,11 @@
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import {
+  AuditError,
+  auditGitHubRepository,
+  listOwnerRepositories,
+  type AuditClientOptions,
+} from "./auditor.ts";
 import {
   authenticateUser,
   createJwt,
@@ -11,6 +18,7 @@ import {
   applySecurityHeaders,
   applyStrictCors,
   assertJsonContentType,
+  AUDIT_RATE_LIMIT_MAX_REQUESTS,
   AUTH_RATE_LIMIT_MAX_REQUESTS,
   checkRateLimit,
   CONTROL_CHARS_RE,
@@ -25,10 +33,46 @@ export interface AppOptions {
   auth: AuthConfig;
   repository?: IncidentRepository;
   allowedOrigins?: ReadonlySet<string>;
+  audit?: AuditClientOptions;
+}
+
+interface StaticAsset {
+  contentType: string;
+  body: Buffer;
 }
 
 const UUID_V4_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Charge en mémoire la liste blanche stricte des fichiers statiques de la console web.
+ * Aucun chemin n'est dérivé des entrées utilisateur (prévention absolue du Path Traversal).
+ */
+function loadStaticAssets(): ReadonlyMap<string, StaticAsset> {
+  const assets = new Map<string, StaticAsset>();
+  const entries: Array<[string[], URL, string]> = [
+    [["/", "/index.html"], new URL("../public/index.html", import.meta.url), "text/html; charset=utf-8"],
+    [["/styles.css"], new URL("../public/styles.css", import.meta.url), "text/css; charset=utf-8"],
+    [
+      ["/app.js"],
+      new URL("../public/app.js", import.meta.url),
+      "application/javascript; charset=utf-8",
+    ],
+    [["/favicon.svg"], new URL("../public/favicon.svg", import.meta.url), "image/svg+xml; charset=utf-8"],
+  ];
+
+  for (const [routes, fileUrl, contentType] of entries) {
+    try {
+      const body = readFileSync(fileUrl);
+      for (const route of routes) {
+        assets.set(route, { contentType, body });
+      }
+    } catch {
+      // Fallback gracieux si le dossier public/ est absent dans un contexte minimal
+    }
+  }
+  return assets;
+}
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -57,9 +101,22 @@ export function createApp(options: AppOptions): Server {
   const repository = options.repository ?? new InMemoryIncidentRepository();
   const { auth } = options;
   const allowedOrigins: ReadonlySet<string> = options.allowedOrigins ?? new Set();
+  const auditOptions: AuditClientOptions = options.audit ?? {};
+  const staticAssets = loadStaticAssets();
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    applySecurityHeaders(res);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      applySecurityHeaders(res, "api");
+      sendJson(res, 400, { error: "URL malformée." });
+      return;
+    }
+
+    const pathname = parsedUrl.pathname;
+    const staticAsset = staticAssets.get(pathname);
+    applySecurityHeaders(res, staticAsset ? "web" : "api");
     const corsAllowed = applyStrictCors(req, res, allowedOrigins);
 
     const clientIp = req.socket.remoteAddress ?? "unknown";
@@ -68,7 +125,7 @@ export function createApp(options: AppOptions): Server {
 
     if (!rate.allowed) {
       res.setHeader("Retry-After", String(rate.retryAfterSeconds));
-      logEvent("WARN", "rate_limit_exceeded", { clientIp, path: req.url });
+      logEvent("WARN", "rate_limit_exceeded", { clientIp, path: pathname });
       sendJson(res, 429, { error: "Trop de requêtes. Réessayez plus tard." });
       return;
     }
@@ -87,15 +144,28 @@ export function createApp(options: AppOptions): Server {
       res.end();
       return;
     }
-    let pathname: string;
-    try {
-      pathname = new URL(req.url ?? "/", "http://localhost").pathname;
-    } catch {
-      sendJson(res, 400, { error: "URL malformée." });
-      return;
-    }
 
     try {
+      // -----------------------------------------------------------------------
+      // Public : Console web statique (liste blanche stricte, CSP web dédiée)
+      // -----------------------------------------------------------------------
+      if (staticAsset) {
+        if (method !== "GET" && method !== "HEAD") {
+          res.setHeader("Allow", "GET, HEAD");
+          sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Type", staticAsset.contentType);
+        res.setHeader("Content-Length", staticAsset.body.byteLength);
+        if (method === "HEAD") {
+          res.end();
+          return;
+        }
+        res.end(staticAsset.body);
+        return;
+      }
+
       // -----------------------------------------------------------------------
       // Public : /health (GET / HEAD)
       // -----------------------------------------------------------------------
@@ -118,6 +188,9 @@ export function createApp(options: AppOptions): Server {
           service: "devsecops-pipeline-lab",
           storage: repository.backend,
           uptimeSeconds: Math.floor(process.uptime()),
+          githubTokenConfigured: Boolean(
+            auditOptions.githubToken && auditOptions.githubToken.trim().length > 0
+          ),
         });
         return;
       }
@@ -293,8 +366,71 @@ export function createApp(options: AppOptions): Server {
         return;
       }
 
+      // -----------------------------------------------------------------------
+      // Protégé par JWT : Audit de posture DevSecOps (/api/v1/audit & /repos)
+      // -----------------------------------------------------------------------
+      if (pathname === "/api/v1/audit" || pathname === "/api/v1/audit/repos") {
+        if (method !== "GET") {
+          res.setHeader("Allow", "GET");
+          sendJson(res, 405, { error: "Méthode HTTP non autorisée." });
+          return;
+        }
+
+        const token = extractBearerToken(req.headers.authorization);
+        const claims = token ? verifyJwt(token, auth.jwtSecret) : null;
+        if (!claims) {
+          res.setHeader("WWW-Authenticate", 'Bearer realm="incident-api"');
+          logEvent("WARN", "unauthorized_access", { clientIp, method, path: pathname });
+          sendJson(res, 401, { error: "Authentification Bearer JWT valide requise." });
+          return;
+        }
+
+        const auditRate = checkRateLimit(`audit:${clientIp}`, AUDIT_RATE_LIMIT_MAX_REQUESTS);
+        res.setHeader("X-RateLimit-Remaining", String(auditRate.remaining));
+        if (!auditRate.allowed) {
+          res.setHeader("Retry-After", String(auditRate.retryAfterSeconds));
+          logEvent("WARN", "audit_rate_limit_exceeded", { clientIp, sub: claims.sub });
+          sendJson(res, 429, { error: "Trop de requêtes d'audit. Réessayez plus tard." });
+          return;
+        }
+
+        if (pathname === "/api/v1/audit") {
+          const repoParam = parsedUrl.searchParams.get("repo") ?? "";
+          const refresh = parsedUrl.searchParams.get("refresh") === "1";
+          const report = await auditGitHubRepository(repoParam, auditOptions, refresh);
+          logEvent("INFO", "repo_audited", {
+            sub: claims.sub,
+            repo: report.repo.fullName,
+            verdict: report.verdict,
+            score: report.score,
+            cached: report.meta.cached,
+          });
+          sendJson(res, 200, report);
+          return;
+        }
+
+        const ownerParam = parsedUrl.searchParams.get("owner") ?? "";
+        const result = await listOwnerRepositories(ownerParam, auditOptions);
+        logEvent("INFO", "owner_repos_listed", {
+          sub: claims.sub,
+          owner: result.owner,
+          count: result.items.length,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       sendJson(res, 404, { error: "Ressource introuvable." });
     } catch (error: unknown) {
+      if (error instanceof AuditError) {
+        logEvent("WARN", "audit_error", {
+          clientIp,
+          path: pathname,
+          statusCode: error.statusCode,
+        });
+        sendJson(res, error.statusCode, { error: error.message });
+        return;
+      }
       if (error instanceof UnsupportedMediaTypeError) {
         logEvent("WARN", "unsupported_media_type", { clientIp, path: pathname });
         sendJson(res, 415, { error: "Content-Type 'application/json' requis." });

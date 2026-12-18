@@ -5,6 +5,7 @@ export const MAX_INCIDENTS = 1_000; // Borne mémoire anti-OOM (conteneur 128 Mo
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const RATE_LIMIT_MAX_REQUESTS = 100;
 export const AUTH_RATE_LIMIT_MAX_REQUESTS = 10; // Anti-bruteforce strict sur /auth/token
+export const AUDIT_RATE_LIMIT_MAX_REQUESTS = 30; // Protection quota API GitHub
 const MAX_RATE_KEYS = 10_000;
 
 interface RateEntry {
@@ -18,18 +19,35 @@ const rateStore = new Map<string, RateEntry>();
 export const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+export type SecurityHeaderMode = "api" | "web";
+
 /**
  * Applique des en-têtes HTTP de sécurité stricts (OWASP / ANSSI).
+ * - mode "api" : CSP default-src 'none' (endpoints JSON)
+ * - mode "web" : CSP stricte 'self' sans unsafe-inline/unsafe-eval + isolation cross-origin
  */
-export function applySecurityHeaders(res: ServerResponse): void {
+export function applySecurityHeaders(
+  res: ServerResponse,
+  mode: SecurityHeaderMode = "api"
+): void {
   res.removeHeader("X-Powered-By");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader(
-    "Content-Security-Policy",
-    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
-  );
+  if (mode === "web") {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    );
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  } else {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    );
+  }
   res.setHeader(
     "Strict-Transport-Security",
     "max-age=63072000; includeSubDomains; preload"

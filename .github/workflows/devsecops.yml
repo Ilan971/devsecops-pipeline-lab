@@ -88,7 +88,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Semgrep SAST on TypeScript source
+      - name: Run Semgrep SAST on TypeScript backend and web frontend
         run: |
           docker run --rm -v "${{ github.workspace }}:/src" \
             semgrep/semgrep:latest semgrep scan \
@@ -97,7 +97,7 @@ jobs:
             --config p/typescript \
             --config p/owasp-top-ten \
             --error \
-            /src/src
+            /src/src /src/public
 
   # ============================================================================
   # GATE 4 : SCA (npm audit), Terraform Validate & Audit IaC/Docker (Trivy Config)
@@ -203,9 +203,11 @@ jobs:
             fi
           done
 
-          # 5. Sondes live : /health, 401 sans JWT, émission JWT, RBAC 403 ANALYST vs 204 ADMIN
+          # 5. Sondes live : console web /, /health, 401 sans JWT, émission JWT, RBAC 403 ANALYST vs 204 ADMIN
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/health)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/v1/incidents)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:3000/api/v1/audit?repo=Ilan971/devsecops-pipeline-lab')" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE http://127.0.0.1:3000/health)" = "405"
 
           ANALYST_JWT=$(curl -fsS -X POST -H 'Content-Type: application/json' \
@@ -223,24 +225,24 @@ jobs:
           # ANALYST interdit sur DELETE (403), ADMIN autorisé (204)
           test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ANALYST_JWT" "http://127.0.0.1:3000/api/v1/incidents/$INC_ID")" = "403"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ADMIN_JWT" "http://127.0.0.1:3000/api/v1/incidents/$INC_ID")" = "204"
-          echo "Audit conteneur + JWT/RBAC live vérifié ✅"
+          echo "Audit conteneur + Console Web + JWT/RBAC live vérifié ✅"
 
           echo "- Utilisateur runtime : \`$RUNTIME_ID\` | Capabilities : \`$CAP_EFF\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Durcissement & RBAC live : \`read-only rootfs\`, sans \`npm/yarn/curl\`, 401/403/204 vérifiés ✅" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Durcissement & RBAC live : \`read-only rootfs\`, sans \`npm/yarn/curl\`, console \`/\` + 401/403/204 vérifiés ✅" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "Gate 5c - DAST OWASP ZAP Baseline contre l'API en direct"
+      - name: "Gate 5c - DAST OWASP ZAP Baseline contre la console web en direct"
         run: |
           mkdir -p zap-report
           chmod 777 zap-report
           docker run --rm --network host \
             -v "${{ github.workspace }}/zap-report:/zap/wrk:rw" \
             ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
-            -t http://127.0.0.1:3000/health \
+            -t http://127.0.0.1:3000/ \
             -I \
             -r zap-report.html \
             -w zap-report.md
           docker rm -f api-smoke
-          echo "- DAST OWASP ZAP Baseline : exécuté contre l'API live (\`dast-owasp-zap-report\` archivé) ✅" >> "$GITHUB_STEP_SUMMARY"
+          echo "- DAST OWASP ZAP Baseline : exécuté contre la console web live \`/\` (\`dast-owasp-zap-report\` archivé) ✅" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload DAST OWASP ZAP report artifact
         uses: actions/upload-artifact@v4

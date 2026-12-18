@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { createHmac } from "node:crypto";
 import { createApp } from "../src/app.ts";
+import { clearAuditCache } from "../src/auditor.ts";
 import { createJwt, verifyJwt, type AuthConfig } from "../src/auth.ts";
 import { createRepositoryFromEnv } from "../src/repository.ts";
 import {
@@ -29,9 +30,242 @@ const authConfig: AuthConfig = {
   ],
 };
 
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "x-ratelimit-remaining": "55",
+      "x-ratelimit-limit": "60",
+    },
+  });
+}
+
+// Fetcher GitHub simulé pour des tests 100 % hors-ligne, rapides et déterministes
+const mockGitHubFetcher: typeof fetch = async (input) => {
+  const url = new URL(typeof input === "string" ? input : input.toString());
+  const path = url.pathname;
+
+  // Dépôt 1 : Protégé (appelle reusable-devsecops.yml + dernier run vert)
+  if (path === "/repos/Ilan971/protected-app") {
+    return jsonResponse({
+      full_name: "Ilan971/protected-app",
+      name: "protected-app",
+      owner: { login: "Ilan971" },
+      description: "Application sécurisée avec chaîne DevSecOps",
+      html_url: "https://github.com/Ilan971/protected-app",
+      private: false,
+      archived: false,
+      default_branch: "main",
+      language: "TypeScript",
+      license: { spdx_id: "MIT" },
+      pushed_at: "2026-12-17T10:00:00Z",
+    });
+  }
+  if (path === "/repos/Ilan971/protected-app/git/trees/main") {
+    return jsonResponse({
+      tree: [
+        { path: ".github/workflows/devsecops.yml", type: "blob" },
+        { path: ".github/dependabot.yml", type: "blob" },
+        { path: "SECURITY.md", type: "blob" },
+        { path: "package.json", type: "blob" },
+        { path: "package-lock.json", type: "blob" },
+        { path: "Dockerfile", type: "blob" },
+      ],
+    });
+  }
+  if (path === "/repos/Ilan971/protected-app/contents/.github/workflows/devsecops.yml") {
+    const yaml = [
+      "name: DevSecOps",
+      "permissions:",
+      "  contents: read",
+      "jobs:",
+      "  security:",
+      "    uses: Ilan971/devsecops-pipeline-lab/.github/workflows/reusable-devsecops.yml@main",
+    ].join("\n");
+    return jsonResponse({
+      encoding: "base64",
+      size: yaml.length,
+      content: Buffer.from(yaml, "utf8").toString("base64"),
+    });
+  }
+  if (path === "/repos/Ilan971/protected-app/actions/runs") {
+    return jsonResponse({
+      workflow_runs: [
+        {
+          id: 1001,
+          name: "DevSecOps",
+          status: "completed",
+          conclusion: "success",
+          head_branch: "main",
+          event: "push",
+          created_at: "2026-12-17T10:01:00Z",
+          updated_at: "2026-12-17T10:02:00Z",
+          html_url: "https://github.com/Ilan971/protected-app/actions/runs/1001",
+          path: ".github/workflows/devsecops.yml",
+        },
+      ],
+    });
+  }
+  if (path === "/repos/Ilan971/protected-app/actions/runs/1001/jobs") {
+    return jsonResponse({
+      jobs: [
+        {
+          name: "Reusable Gate 1 - Secret Scanning (Gitleaks)",
+          status: "completed",
+          conclusion: "success",
+          html_url: "https://github.com/Ilan971/protected-app/actions/runs/1001/job/1",
+          started_at: "2026-12-17T10:01:05Z",
+          completed_at: "2026-12-17T10:01:25Z",
+        },
+        {
+          name: "Reusable Gate 2 - SAST (Semgrep OWASP)",
+          status: "completed",
+          conclusion: "success",
+          html_url: "https://github.com/Ilan971/protected-app/actions/runs/1001/job/2",
+          started_at: "2026-12-17T10:01:05Z",
+          completed_at: "2026-12-17T10:01:40Z",
+        },
+      ],
+    });
+  }
+
+  // Dépôt 2 : Non protégé (aucun workflow, package.json sans lockfile, Dockerfile sans IaC scan)
+  if (path === "/repos/Ilan971/unprotected-app") {
+    return jsonResponse({
+      full_name: "Ilan971/unprotected-app",
+      name: "unprotected-app",
+      owner: { login: "Ilan971" },
+      description: "Prototype sans CI sécurité",
+      html_url: "https://github.com/Ilan971/unprotected-app",
+      private: false,
+      archived: false,
+      default_branch: "main",
+      language: "JavaScript",
+      license: null,
+      pushed_at: "2026-12-10T10:00:00Z",
+    });
+  }
+  if (path === "/repos/Ilan971/unprotected-app/git/trees/main") {
+    return jsonResponse({
+      tree: [
+        { path: "web/package.json", type: "blob" },
+        { path: "Dockerfile", type: "blob" },
+      ],
+    });
+  }
+  if (path === "/repos/Ilan971/unprotected-app/actions/runs") {
+    return jsonResponse({ workflow_runs: [] });
+  }
+
+  // Dépôt 3 : Workflow présent mais dernier run en échec -> jamais PROTECTED
+  if (path === "/repos/Ilan971/failing-ci-app") {
+    return jsonResponse({
+      full_name: "Ilan971/failing-ci-app",
+      name: "failing-ci-app",
+      owner: { login: "Ilan971" },
+      description: "Pipeline rouge",
+      html_url: "https://github.com/Ilan971/failing-ci-app",
+      private: false,
+      archived: false,
+      default_branch: "main",
+      language: "TypeScript",
+      license: { spdx_id: "MIT" },
+      pushed_at: "2026-12-16T10:00:00Z",
+    });
+  }
+  if (path === "/repos/Ilan971/failing-ci-app/git/trees/main") {
+    return jsonResponse({
+      tree: [
+        { path: ".github/workflows/devsecops.yml", type: "blob" },
+        { path: "package.json", type: "blob" },
+        { path: "package-lock.json", type: "blob" },
+      ],
+    });
+  }
+  if (path === "/repos/Ilan971/failing-ci-app/contents/.github/workflows/devsecops.yml") {
+    const yaml =
+      "uses: Ilan971/devsecops-pipeline-lab/.github/workflows/reusable-devsecops.yml@main";
+    return jsonResponse({
+      encoding: "base64",
+      size: yaml.length,
+      content: Buffer.from(yaml, "utf8").toString("base64"),
+    });
+  }
+  if (path === "/repos/Ilan971/failing-ci-app/actions/runs") {
+    return jsonResponse({
+      workflow_runs: [
+        {
+          id: 2002,
+          name: "DevSecOps",
+          status: "completed",
+          conclusion: "failure",
+          head_branch: "main",
+          event: "push",
+          created_at: "2026-12-16T10:01:00Z",
+          updated_at: "2026-12-16T10:02:00Z",
+          html_url: "https://github.com/Ilan971/failing-ci-app/actions/runs/2002",
+          path: ".github/workflows/devsecops.yml",
+        },
+      ],
+    });
+  }
+  if (path === "/repos/Ilan971/failing-ci-app/actions/runs/2002/jobs") {
+    return jsonResponse({
+      jobs: [
+        {
+          name: "Gate 1 - Secret Scanning (Gitleaks)",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://github.com/Ilan971/failing-ci-app/actions/runs/2002/job/1",
+          started_at: null,
+          completed_at: null,
+        },
+      ],
+    });
+  }
+
+  // Liste des dépôts d'un compte
+  if (path === "/users/Ilan971/repos") {
+    return jsonResponse([
+      {
+        full_name: "Ilan971/protected-app",
+        name: "protected-app",
+        owner: { login: "Ilan971" },
+        description: "Application sécurisée",
+        html_url: "https://github.com/Ilan971/protected-app",
+        private: false,
+        archived: false,
+        default_branch: "main",
+        language: "TypeScript",
+        pushed_at: "2026-12-17T10:00:00Z",
+      },
+      {
+        full_name: "Ilan971/old-archived",
+        name: "old-archived",
+        owner: { login: "Ilan971" },
+        description: "Dépôt archivé ignoré",
+        html_url: "https://github.com/Ilan971/old-archived",
+        private: false,
+        archived: true,
+        default_branch: "main",
+        language: "HTML",
+        pushed_at: "2024-01-01T00:00:00Z",
+      },
+    ]);
+  }
+
+  return jsonResponse({ message: "Not Found" }, 404);
+};
+
 const repository = createRepositoryFromEnv();
 const allowedOrigins = parseAllowedOrigins("http://localhost:5173,https://app.example.fr");
-const server = createApp({ auth: authConfig, repository, allowedOrigins });
+const server = createApp({
+  auth: authConfig,
+  repository,
+  allowedOrigins,
+  audit: { fetcher: mockGitHubFetcher, cacheTtlMs: 0 },
+});
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address() as AddressInfo;
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -50,6 +284,7 @@ async function getToken(username: string, password: string): Promise<string> {
 describe(`API REST Sécurisée (${repository.backend}) — Auth JWT, RBAC, AppSec, SQLi & Charge`, () => {
   beforeEach(() => {
     resetRateLimitStore();
+    clearAuditCache();
   });
 
   after(async () => {
@@ -509,4 +744,157 @@ describe(`API REST Sécurisée (${repository.backend}) — Auth JWT, RBAC, AppSe
       });
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // 6. Console Web Statique (liste blanche, CSP stricte sans unsafe-inline)
+  // ---------------------------------------------------------------------------
+  it("GET / sert la console web HTML avec CSP stricte sans unsafe-inline ni unsafe-eval", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "text/html; charset=utf-8");
+    const csp = res.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /default-src 'self'/);
+    assert.match(csp, /script-src 'self'/);
+    assert.match(csp, /style-src 'self'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
+    assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
+    assert.equal(res.headers.get("cross-origin-embedder-policy"), "require-corp");
+    assert.equal(res.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+
+    const html = await res.text();
+    assert.match(html, /Contrôle de posture DevSecOps/);
+    assert.match(html, /src="\/app\.js"/);
+
+    const cssRes = await fetch(`${baseUrl}/styles.css`);
+    assert.equal(cssRes.status, 200);
+    assert.equal(cssRes.headers.get("content-type"), "text/css; charset=utf-8");
+
+    const jsRes = await fetch(`${baseUrl}/app.js`);
+    assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.headers.get("content-type"), "application/javascript; charset=utf-8");
+
+    const headRes = await fetch(`${baseUrl}/`, { method: "HEAD" });
+    assert.equal(headRes.status, 200);
+    assert.equal(await headRes.text(), "");
+
+    const postWeb = await fetch(`${baseUrl}/`, { method: "POST" });
+    assert.equal(postWeb.status, 405);
+    assert.equal(postWeb.headers.get("allow"), "GET, HEAD");
+  });
+
+  // ---------------------------------------------------------------------------
+  // 7. Audit de posture DevSecOps GitHub (/api/v1/audit & Anti-SSRF)
+  // ---------------------------------------------------------------------------
+  it("Protège /api/v1/audit par JWT (401), bloque POST (405) et rejette les entrées SSRF (400)", async () => {
+    const unauth = await fetch(`${baseUrl}/api/v1/audit?repo=Ilan971/protected-app`);
+    assert.equal(unauth.status, 401);
+    assert.match(unauth.headers.get("www-authenticate") ?? "", /^Bearer/);
+
+    const analystToken = await getToken("analyst", ANALYST_PASS);
+
+    const wrongMethod = await fetch(`${baseUrl}/api/v1/audit?repo=Ilan971/protected-app`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.headers.get("allow"), "GET");
+
+    for (const maliciousRepo of [
+      "",
+      "http://169.254.169.254/latest/meta-data",
+      "https://evil.example.com/Ilan971/repo",
+      "Ilan971/../etc",
+      "Ilan971/repo@attacker.tld",
+      "Ilan971/repo?token=leak",
+      "Ilan971/repo/extra",
+      "Ilan971/bad\r\nheader",
+    ]) {
+      const res = await fetch(
+        `${baseUrl}/api/v1/audit?repo=${encodeURIComponent(maliciousRepo)}`,
+        { headers: { Authorization: `Bearer ${analystToken}` } }
+      );
+      assert.equal(res.status, 400, `Devrait rejeter ${maliciousRepo} en 400`);
+    }
+  });
+
+  it("Audite un dépôt protégé (PROTECTED), en échec CI (PARTIAL) et non protégé (UNPROTECTED)", async () => {
+    const analystToken = await getToken("analyst", ANALYST_PASS);
+
+    // 1. Dépôt protégé (accepte aussi l'URL GitHub complète)
+    const okRes = await fetch(
+      `${baseUrl}/api/v1/audit?repo=${encodeURIComponent("https://github.com/Ilan971/protected-app")}`,
+      { headers: { Authorization: `Bearer ${analystToken}` } }
+    );
+    assert.equal(okRes.status, 200);
+    const protectedReport = (await okRes.json()) as {
+      verdict: string;
+      score: number;
+      usesReusablePipeline: boolean;
+      latestRun: { conclusion: string; jobs: unknown[] } | null;
+    };
+    assert.equal(protectedReport.verdict, "PROTECTED");
+    assert.ok(protectedReport.score >= 95);
+    assert.equal(protectedReport.usesReusablePipeline, true);
+    assert.equal(protectedReport.latestRun?.conclusion, "success");
+    assert.equal(protectedReport.latestRun?.jobs.length, 2);
+
+    // 2. Dépôt avec pipeline présent mais dernier run rouge -> jamais PROTECTED
+    const failCiRes = await fetch(`${baseUrl}/api/v1/audit?repo=Ilan971/failing-ci-app`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(failCiRes.status, 200);
+    const failCiReport = (await failCiRes.json()) as {
+      verdict: string;
+      score: number;
+      recommendations: string[];
+    };
+    assert.equal(failCiReport.verdict, "PARTIAL");
+    assert.ok(failCiReport.recommendations.some((r) => r.includes("échec")));
+
+    // 3. Dépôt non protégé -> UNPROTECTED + workflow YAML adapté au sous-dossier web/
+    const unprotRes = await fetch(`${baseUrl}/api/v1/audit?repo=Ilan971/unprotected-app`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(unprotRes.status, 200);
+    const unprotReport = (await unprotRes.json()) as {
+      verdict: string;
+      score: number;
+      suggestedWorkflowYaml: string;
+      suggestedIncident: { severity: string };
+    };
+    assert.equal(unprotReport.verdict, "UNPROTECTED");
+    assert.ok(unprotReport.score < 45);
+    assert.match(unprotReport.suggestedWorkflowYaml, /reusable-devsecops\.yml@main/);
+    assert.match(unprotReport.suggestedWorkflowYaml, /working-directory: "web"/);
+    assert.equal(unprotReport.suggestedIncident.severity, "HIGH");
+
+    // 4. Dépôt inexistant -> 404 propre
+    const notFoundRes = await fetch(`${baseUrl}/api/v1/audit?repo=Ilan971/does-not-exist`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(notFoundRes.status, 404);
+  });
+
+  it("Liste les dépôts actifs d'un compte via /api/v1/audit/repos en excluant les archivés", async () => {
+    const analystToken = await getToken("analyst", ANALYST_PASS);
+    const res = await fetch(`${baseUrl}/api/v1/audit/repos?owner=Ilan971`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      owner: string;
+      items: Array<{ fullName: string; archived: boolean }>;
+    };
+    assert.equal(body.owner, "Ilan971");
+    assert.equal(body.items.length, 1);
+    assert.equal(body.items[0].fullName, "Ilan971/protected-app");
+
+    const badOwner = await fetch(`${baseUrl}/api/v1/audit/repos?owner=../evil`, {
+      headers: { Authorization: `Bearer ${analystToken}` },
+    });
+    assert.equal(badOwner.status, 400);
+  });
 });
+

@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DevSecOps Posture &amp; SOC — devsecops-pipeline-lab</title>
+    <meta
+      name="description"
+      content="Console locale d'audit de posture DevSecOps GitHub et de suivi d'incidents sécurité protégée par JWT HS256, RBAC et CSP stricte."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <img class="brand-mark" src="/favicon.svg" alt="" width="34" height="34" />
+          <div class="brand-text">
+            <span class="brand-title">devsecops-pipeline-lab</span>
+            <span class="brand-subtitle">Audit de posture GitHub &amp; Console SOC</span>
+          </div>
+        </div>
+
+        <nav class="nav-tabs hidden" id="main-tabs" role="tablist" aria-label="Sections principales">
+          <button
+            type="button"
+            class="nav-tab"
+            id="tab-audit"
+            role="tab"
+            aria-selected="true"
+            aria-controls="view-audit"
+          >
+            Posture des projets
+            <span class="tab-count" id="audit-count-badge">0</span>
+          </button>
+          <button
+            type="button"
+            class="nav-tab"
+            id="tab-incidents"
+            role="tab"
+            aria-selected="false"
+            aria-controls="view-incidents"
+          >
+            Incidents &amp; RBAC
+            <span class="tab-count" id="incidents-count-badge">0</span>
+          </button>
+        </nav>
+
+        <div class="topbar-status">
+          <div class="status-chip" id="health-chip" title="Statut temps réel /health">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="health-text">Vérification API…</span>
+          </div>
+
+          <div class="session-pill hidden" id="session-pill">
+            <span id="session-user-label"></span>
+            <span class="session-ttl" id="session-ttl"></span>
+            <button type="button" class="btn btn-ghost" id="logout-btn">Déconnexion</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <div class="page-header">
+        <div>
+          <h1>Contrôle de posture DevSecOps</h1>
+          <p class="page-lead">
+            Vérifiez en direct si vos dépôts GitHub sont protégés par la chaîne CI/CD de sécurité,
+            inspectez le dernier passage gate par gate et suivez les anomalies dans l'API SOC.
+          </p>
+        </div>
+      </div>
+
+      <!-- ===================================================================
+           Vue 0 : Authentification JWT HS256 (en mémoire uniquement)
+           =================================================================== -->
+      <section id="view-auth" class="auth-layout" aria-label="Connexion JWT">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Connexion sécurisée (JWT HS256)</h2>
+              <p class="panel-subtitle">
+                Le jeton Bearer (15 min) reste strictement en mémoire vive — jamais enregistré en
+                localStorage.
+              </p>
+            </div>
+          </div>
+
+          <form id="login-form" class="auth-form" autocomplete="off">
+            <div class="role-shortcuts">
+              <span>Profil rapide :</span>
+              <button type="button" class="chip-btn" id="preset-analyst">analyst (ANALYST)</button>
+              <button type="button" class="chip-btn" id="preset-admin">admin (ADMIN)</button>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="login-username">Identifiant</label>
+              <input
+                id="login-username"
+                name="username"
+                type="text"
+                class="input input-mono"
+                required
+                maxlength="128"
+                placeholder="analyst ou admin"
+                value="analyst"
+              />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="login-password">Mot de passe</label>
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                class="input"
+                required
+                maxlength="128"
+                placeholder="Défini dans votre fichier .env local"
+              />
+            </div>
+
+            <button type="submit" class="btn btn-primary" id="login-submit">
+              Ouvrir une session JWT
+            </button>
+
+            <div id="login-feedback" class="feedback hidden" role="alert"></div>
+          </form>
+
+          <div class="auth-note">
+            <strong>Rôles RBAC :</strong> <code>ANALYST</code> peut auditer vos projets, lire et
+            créer des incidents (suppression bloquée en <code>403</code>). <code>ADMIN</code>
+            dispose en plus du droit <code>DELETE</code>. Les mots de passe proviennent de
+            <code>DEMO_ANALYST_PASSWORD</code> et <code>DEMO_ADMIN_PASSWORD</code> dans
+            <code>.env</code>.
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Ce que vérifie l'audit automatique</h2>
+              <p class="panel-subtitle">
+                Analyse lecture seule via l'API GitHub (dépôts publics par défaut, dépôts privés si
+                <code>GITHUB_TOKEN</code> est défini dans <code>.env</code>).
+              </p>
+            </div>
+          </div>
+
+          <ol class="gates-list">
+            <li>
+              <span class="gate-num">1</span>
+              <div>
+                <span class="gate-title">Détection de la chaîne DevSecOps</span>
+                <span class="gate-desc">
+                  Vérifie l'appel à reusable-devsecops.yml ou la présence de workflows sécurité dans
+                  .github/workflows/.
+                </span>
+              </div>
+            </li>
+            <li>
+              <span class="gate-num">2</span>
+              <div>
+                <span class="gate-title">Statut réel du dernier pipeline &amp; détail par gate</span>
+                <span class="gate-desc">
+                  Contrôle le dernier run GitHub Actions sur la branche principale et liste chaque
+                  job (vert, rouge ou en cours).
+                </span>
+              </div>
+            </li>
+            <li>
+              <span class="gate-num">3</span>
+              <div>
+                <span class="gate-title">Couverture des scanners open-source</span>
+                <span class="gate-desc">
+                  Secret Scanning (Gitleaks), SAST (Semgrep / CodeQL), SCA (npm audit / Trivy FS) et
+                  IaC / Docker (Trivy Config).
+                </span>
+              </div>
+            </li>
+            <li>
+              <span class="gate-num">4</span>
+              <div>
+                <span class="gate-title">Hygiène &amp; remédiation immédiate</span>
+                <span class="gate-desc">
+                  Lockfile, moindre privilège GITHUB_TOKEN, Dependabot, SECURITY.md et génération
+                  d'un workflow prêt à copier en 10 lignes.
+                </span>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           Vue 1 : Posture DevSecOps des projets GitHub
+           =================================================================== -->
+      <section
+        id="view-audit"
+        class="hidden"
+        role="tabpanel"
+        aria-labelledby="tab-audit"
+      >
+        <div class="audit-controls-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Auditer un projet GitHub</h2>
+                <p class="panel-subtitle">
+                  Saisissez <code>owner/repo</code> ou collez directement l'URL GitHub du dépôt.
+                </p>
+              </div>
+            </div>
+
+            <form id="audit-repo-form" class="form-row">
+              <div class="field">
+                <label class="field-label" for="audit-repo-input">Dépôt cible</label>
+                <input
+                  id="audit-repo-input"
+                  name="repo"
+                  type="text"
+                  class="input input-mono"
+                  required
+                  maxlength="200"
+                  placeholder="ex: Ilan971/SAE403_website"
+                />
+              </div>
+              <button type="submit" class="btn btn-primary" id="audit-repo-submit">
+                Auditer le dépôt
+              </button>
+            </form>
+
+            <div class="quick-examples">
+              <span>Exemples rapides :</span>
+              <button
+                type="button"
+                class="chip-btn"
+                id="quick-lab-btn"
+                data-repo="Ilan971/devsecops-pipeline-lab"
+              >
+                Ilan971/devsecops-pipeline-lab
+              </button>
+              <button
+                type="button"
+                class="chip-btn"
+                id="quick-sae-btn"
+                data-repo="Ilan971/SAE403_website"
+              >
+                Ilan971/SAE403_website
+              </button>
+            </div>
+
+            <div id="audit-feedback" class="feedback hidden" role="alert"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Explorer les dépôts d'un compte</h2>
+                <p class="panel-subtitle" id="github-mode-hint">
+                  Chargez vos projets GitHub récents pour les vérifier en un clic.
+                </p>
+              </div>
+            </div>
+
+            <form id="owner-repos-form" class="form-row">
+              <div class="field">
+                <label class="field-label" for="owner-input">Compte / Organisation</label>
+                <input
+                  id="owner-input"
+                  name="owner"
+                  type="text"
+                  class="input input-mono"
+                  required
+                  maxlength="100"
+                  value="Ilan971"
+                  placeholder="Ilan971"
+                />
+              </div>
+              <button type="submit" class="btn btn-secondary" id="owner-repos-submit">
+                Lister les projets
+              </button>
+            </form>
+
+            <div id="owner-feedback" class="feedback hidden" role="alert"></div>
+          </div>
+        </div>
+
+        <!-- Liste des dépôts chargés pour un compte -->
+        <div id="owner-repos-panel" class="panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title" id="owner-repos-title">Projets du compte</h2>
+              <p class="panel-subtitle" id="owner-repos-subtitle"></p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="audit-batch-btn">
+              Auditer les 5 plus récents
+            </button>
+          </div>
+          <div id="owner-repos-list" class="owner-repos-list"></div>
+        </div>
+
+        <!-- Tableau comparatif multi-projets -->
+        <div id="session-summary-panel" class="panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Synthèse des projets vérifiés (session)</h2>
+              <p class="panel-subtitle">
+                Comparez instantanément le niveau de protection de vos dépôts audités.
+              </p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Projet</th>
+                  <th>Verdict</th>
+                  <th>Score</th>
+                  <th>Chaîne réutilisable</th>
+                  <th>Dernier pipeline</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="session-summary-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Rapport détaillé du projet sélectionné -->
+        <article id="audit-report-panel" class="panel hidden" aria-live="polite">
+          <div class="report-hero">
+            <div>
+              <div class="report-title-row">
+                <h2 class="report-repo-title">
+                  <a
+                    id="report-repo-link"
+                    href="#"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  ></a>
+                </h2>
+                <span id="report-verdict-badge" class="badge badge-lg"></span>
+                <span id="report-visibility-badge" class="badge badge-neutral"></span>
+              </div>
+              <p id="report-description" class="panel-subtitle"></p>
+              <div id="report-meta-row" class="report-meta-row"></div>
+            </div>
+
+            <div class="score-block">
+              <div class="score-top">
+                <span class="field-label">Score DevSecOps</span>
+                <div>
+                  <span id="report-score-value" class="score-number">0</span>
+                  <span class="score-denom">/ 100</span>
+                </div>
+              </div>
+              <progress
+                id="report-score-progress"
+                class="score-progress"
+                max="100"
+                value="0"
+              ></progress>
+            </div>
+          </div>
+
+          <div class="report-actions">
+            <div class="report-action-btns">
+              <button type="button" class="btn btn-secondary btn-sm" id="report-refresh-btn">
+                Ré-auditer (sans cache)
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" id="report-create-incident-btn">
+                Enregistrer en incident SOC
+              </button>
+            </div>
+            <span id="report-quota-hint" class="quota-hint"></span>
+          </div>
+
+          <div id="report-action-feedback" class="feedback hidden" role="status"></div>
+
+          <div class="report-columns">
+            <div>
+              <h3 class="sub-title">Contrôles de sécurité vérifiés</h3>
+              <ul id="report-checks-list" class="checks-list"></ul>
+            </div>
+
+            <div>
+              <div class="sub-section">
+                <h3 class="sub-title">
+                  <span>Dernier pipeline GitHub Actions</span>
+                  <a
+                    id="report-run-link"
+                    class="hidden"
+                    href="#"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Ouvrir sur GitHub
+                  </a>
+                </h3>
+                <div id="report-run-summary"></div>
+                <ul id="report-jobs-list" class="jobs-list"></ul>
+              </div>
+
+              <div class="sub-section">
+                <h3 class="sub-title">Recommandations prioritaires</h3>
+                <ul id="report-reco-list" class="reco-list"></ul>
+              </div>
+
+              <div class="sub-section">
+                <h3 class="sub-title">
+                  <span>Protéger ce dépôt en 10 lignes (.github/workflows/devsecops.yml)</span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="copy-yaml-btn">
+                    Copier le YAML
+                  </button>
+                </h3>
+                <pre class="code-block"><code id="report-yaml-code"></code></pre>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- ===================================================================
+           Vue 2 : Suivi d'incidents & Démonstration RBAC
+           =================================================================== -->
+      <section
+        id="view-incidents"
+        class="hidden"
+        role="tabpanel"
+        aria-labelledby="tab-incidents"
+      >
+        <div class="incidents-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Déclarer un incident</h2>
+                <p class="panel-subtitle">
+                  Validé côté serveur (anti-SQLi, anti-CRLF, anti-prototype pollution).
+                </p>
+              </div>
+            </div>
+
+            <form id="incident-form" class="incident-form">
+              <div class="field">
+                <label class="field-label" for="incident-title">Titre (3 à 120 caractères)</label>
+                <input
+                  id="incident-title"
+                  name="title"
+                  type="text"
+                  class="input"
+                  required
+                  minlength="3"
+                  maxlength="120"
+                  placeholder="ex: Workflow DevSecOps absent sur projet API"
+                />
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="incident-severity">Sévérité</label>
+                <select id="incident-severity" name="severity" class="select">
+                  <option value="LOW">LOW</option>
+                  <option value="MEDIUM" selected>MEDIUM</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="incident-source">Source (2 à 60 caractères)</label>
+                <input
+                  id="incident-source"
+                  name="source"
+                  type="text"
+                  class="input input-mono"
+                  required
+                  minlength="2"
+                  maxlength="60"
+                  value="devsecops-console"
+                />
+              </div>
+
+              <button type="submit" class="btn btn-primary" id="incident-submit">
+                Créer l'incident
+              </button>
+
+              <div id="incident-feedback" class="feedback hidden" role="alert"></div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Journal des incidents sécurité</h2>
+                <p class="panel-subtitle" id="rbac-hint">
+                  Testez le contrôle d'accès RBAC : la suppression renvoie 403 en ANALYST et 204 en
+                  ADMIN.
+                </p>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="incidents-refresh-btn">
+                Actualiser
+              </button>
+            </div>
+
+            <div class="filter-bar" id="severity-filters" role="group" aria-label="Filtre sévérité">
+              <button type="button" class="filter-pill is-active" data-severity="ALL">Tous</button>
+              <button type="button" class="filter-pill" data-severity="CRITICAL">CRITICAL</button>
+              <button type="button" class="filter-pill" data-severity="HIGH">HIGH</button>
+              <button type="button" class="filter-pill" data-severity="MEDIUM">MEDIUM</button>
+              <button type="button" class="filter-pill" data-severity="LOW">LOW</button>
+            </div>
+
+            <div id="incidents-list-feedback" class="feedback hidden" role="alert"></div>
+
+            <ul id="incidents-list" class="incidents-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           Journal réseau AppSec en direct (pied de page)
+           =================================================================== -->
+      <footer class="activity-footer">
+        <details class="activity-details" id="activity-details">
+          <summary class="activity-summary">
+            <span>Journal des requêtes API AppSec (en direct)</span>
+            <span class="mono" id="activity-count">0 appel</span>
+          </summary>
+          <ul id="activity-list" class="activity-list"></ul>
+        </details>
+      </footer>
+    </main>
+  </body>
+</html>
