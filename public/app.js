@@ -253,12 +253,25 @@
     }
   }
 
+  function clearSessionFeedbacks() {
+    for (const id of [
+      "audit-feedback",
+      "owner-feedback",
+      "report-action-feedback",
+      "incident-feedback",
+      "incidents-list-feedback",
+    ]) {
+      setFeedback($(id), "", "info");
+    }
+  }
+
   function logout(reasonMessage) {
     session = null;
     if (ttlTimerId !== null) {
       clearInterval(ttlTimerId);
       ttlTimerId = null;
     }
+    clearSessionFeedbacks();
     applySessionUi();
     if (reasonMessage) {
       setFeedback($("login-feedback"), reasonMessage, "info");
@@ -304,7 +317,9 @@
       ttlTimerId = setInterval(updateTtlLabel, 1000);
 
       applySessionUi();
-      void loadIncidents();
+      if (activeTab === "audit") {
+        void loadIncidents();
+      }
     } catch {
       setFeedback(feedback, "Erreur réseau lors de l'authentification.", "error");
     } finally {
