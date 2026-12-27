@@ -1,6 +1,6 @@
 {
   "name": "devsecops-pipeline-lab",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "API REST TypeScript/Node.js + PostgreSQL 16 + JWT/RBAC sécurisée avec usine logicielle DevSecOps réutilisable (GitHub Actions, Gitleaks, Semgrep, Terraform, Docker durci, Trivy, OWASP ZAP, SBOM CycloneDX).",
   "type": "module",
   "engines": {

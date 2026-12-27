@@ -65,3 +65,16 @@ Ce document recense les décisions d'architecture et d'arbitrage sécurité pris
 * **Contexte :** Le provisionnement manuel en console Cloud est source d'erreurs critiques (base de données exposée publiquement, groupes de sécurité trop permissifs, chiffrement oublié).
 * **Décision :** Modéliser l'infrastructure cible (`infra/terraform/`, région `eu-west-3` Paris) avec séparation stricte en 3 tiers (*Public ALB* / *Privé App* / *Isolé DB*), verrouillage du Security Group par défaut, **VPC Flow Logs chiffrés KMS**, **RDS PostgreSQL 16** non public (`publicly_accessible = false`), `rds.force_ssl = 1`, chiffrement KMS avec rotation et gestion du mot de passe maître par **AWS Secrets Manager**.
 * **Validation CI :** Chaque push/PR exécute `terraform fmt -check`, `terraform validate` et **Trivy Config** (`CRITICAL/HIGH` bloquants) sans coût Cloud (0 €).
+
+---
+
+## ADR-009 — Console Web d'Audit DevSecOps zéro-dépendance (`public/`), CSP différenciée & Anti-SSRF
+
+* **Contexte :** Vérifier directement si un dépôt GitHub est protégé par la chaîne DevSecOps et démontrer le contrôle d'accès RBAC en direct nécessitait une interface visuelle, sans pour autant alourdir l'arbre `npm` ni casser `ADR-001`.
+* **Décision :**
+  * Implémenter la console (`public/index.html`, `public/styles.css`, `public/app.js`, `public/favicon.svg`) en HTML/CSS/JS natifs (**0 nouvelle dépendance npm**, aucun CDN ni police externe) servie via une **liste blanche statique fixe** (zéro concaténation de chemin utilisateur, prévention absolue du *Path Traversal*).
+  * Appliquer une **CSP différenciée** : `default-src 'none'` sur `/api/*` et `/health`, et `default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'` (sans `'unsafe-inline'` ni `'unsafe-eval'`) + isolation cross-origin (`COOP`/`COEP`/`CORP`) sur la console web.
+  * Conserver le jeton JWT exclusivement en **mémoire vive JavaScript** (jamais en `localStorage`) et rendre le DOM sans jamais appeler `innerHTML`.
+  * Exposer `GET /api/v1/audit` et `GET /api/v1/audit/repos` derrière authentification JWT avec validation anti-SSRF stricte (`owner/repo`, origine figée `https://api.github.com`, `redirect: "error"`, timeout 8 s) et support optionnel d'un `GITHUB_TOKEN` côté serveur en lecture seule pour les dépôts privés.
+* **Impact CI :** **Gate 3 (Semgrep)** couvre désormais aussi `public/` et **Gate 5c (OWASP ZAP Baseline)** audite directement la surface web `/` en plus de l'API.
+

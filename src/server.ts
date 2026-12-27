@@ -38,7 +38,14 @@ try {
   process.exit(1);
 }
 
-const server = createApp({ auth, repository, allowedOrigins });
+const githubToken = process.env.GITHUB_TOKEN?.trim() || undefined;
+
+const server = createApp({
+  auth,
+  repository,
+  allowedOrigins,
+  audit: { githubToken },
+});
 
 server.listen(PORT, HOST, () => {
   process.stdout.write(
@@ -50,6 +57,7 @@ server.listen(PORT, HOST, () => {
       port: PORT,
       storage: repository.backend,
       corsAllowedOriginsCount: allowedOrigins.size,
+      githubTokenConfigured: Boolean(githubToken),
     })}\n`
   );
 });

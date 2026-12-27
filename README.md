@@ -55,9 +55,10 @@ flowchart LR
 
 ## Ce que contient ce projet (pour les profils techniques)
 
-* **Application exemple sécurisée (`src/`, `db/`) :** API REST TypeScript / Node.js 24 + PostgreSQL 16 (requêtes paramétrées anti-injection SQL), authentification par jetons **JWT HS256**, séparation des rôles **RBAC**, anti-bruteforce (`10 essais/min`), CORS par liste blanche stricte et en-têtes OWASP.
+* **Console web d'audit & SOC zéro-dépendance (`public/`, `src/auditor.ts`) :** interface locale servie sur `http://localhost:3000/` permettant d'auditer en direct la posture DevSecOps de n'importe quel dépôt GitHub (détection de `reusable-devsecops.yml`, statut réel du dernier pipeline gate par gate, hygiène sécurité, snippet YAML prêt à copier) et de tester le RBAC sur les incidents — **0 dépendance npm ajoutée**, CSP stricte sans `unsafe-inline`, JWT en mémoire uniquement.
+* **Application exemple sécurisée (`src/`, `db/`) :** API REST TypeScript / Node.js 24 + PostgreSQL 16 (requêtes paramétrées anti-injection SQL), authentification par jetons **JWT HS256**, séparation des rôles **RBAC**, anti-bruteforce (`10 essais/min`), protection anti-SSRF sur l'audit GitHub, CORS par liste blanche stricte et en-têtes OWASP.
 * **Infrastructure Cloud sécurisée (`infra/terraform/`) :** plan réseau AWS cloisonné en 3 couches (*Public / Applicatif privé / Base de données isolée et chiffrée KMS*).
-* **Boîte conteneurisée durcie (`Dockerfile`, `docker-compose.yml`) :** image Alpine minimale (`247 Mo`), utilisateur non-root (`uid=10001`), système de fichiers en lecture seule, zéro privilège Linux (`CapEff=0`).
+* **Boîte conteneurisée durcie (`Dockerfile`, `docker-compose.yml`) :** image Alpine minimale, utilisateur non-root (`uid=10001`), système de fichiers en lecture seule, zéro privilège Linux (`CapEff=0`).
 * **Chaîne réutilisable (`.github/workflows/reusable-devsecops.yml`) :** s'intègre en 10 lignes sur n'importe quel autre projet (Node.js, site statique ou autre).
 
 ---
@@ -65,13 +66,16 @@ flowchart LR
 ## Démarrer ou réutiliser le projet
 
 ```bash
-# Lancer les 18 tests de sécurité en local
+# Lancer les 22 tests de sécurité en local
 npm ci
 npm test
 
-# Démarrer l'application en local (après avoir copié .env.example vers .env)
+# Démarrer l'API et la console web en local (après avoir copié .env.example vers .env)
 npm start
+# Puis ouvrir http://localhost:3000 dans votre navigateur
 ```
+
+> **Astuce :** pour auditer aussi vos **dépôts privés** (et passer le quota GitHub de 60 à 5 000 req/h), ajoutez un `GITHUB_TOKEN` en lecture seule dans votre `.env` local (jamais commité).
 
 Pour protéger un autre dépôt GitHub avec cette chaîne :
 
